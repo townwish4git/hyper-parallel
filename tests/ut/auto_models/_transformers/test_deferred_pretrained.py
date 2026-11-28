@@ -17,11 +17,12 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import AutoModelForCausalLM, BertConfig, BertForSequenceClassification
 
+from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.models._transformers.auto_model import (
     HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText,
     HyperAutoModelForSequenceClassification,
@@ -33,12 +34,14 @@ _TARGET = "hyper_parallel.models._transformers.auto_model"
 
 def _make_check_callbacks(test_case, events, model, failed):
     """Create loader and verifier callbacks bound to one test scenario."""
-    def build(*_args, **kwargs):
+    def build(*_args: object, **kwargs: object) -> object:
+        """Record the checkpoint load while preserving the source model."""
         test_case.assertNotIn("verify_hf_weights", kwargs)
         events.append("loaded")
         return model
 
-    def check(actual, source, output, *, phase):
+    def check(actual: object, source: str, output: str, *, phase: str) -> None:
+        """Check the order and arguments of deferred verification."""
         test_case.assertIs(actual, model)
         test_case.assertEqual(events, ["loaded"])
         test_case.assertEqual((source, output, phase),
@@ -52,6 +55,20 @@ def _make_check_callbacks(test_case, events, model, failed):
 
 class TestDeferredPretrained(unittest.TestCase):
     """Construct unquantized models from config for both finalized HF loaders."""
+
+    def test_explicit_plan_applies_with_size_one_mesh(self):
+        """A configured forward adapter must not disappear in local/FSDP-only jobs."""
+        model = torch.nn.Linear(3, 4)
+        mesh = SimpleNamespace(tp_size=1, cp_size=1, ep_size=1, device_mesh=object(),
+                               sequence_parallel=False, loss_parallel=False)
+        planner = Mock()
+        with patch.object(model_builder, "_has_module_owned_layouts", return_value=False), \
+                patch.object(model_builder, "apply_sharding_plan", return_value=(model, {})) as apply:
+            model_builder._plan_and_apply_sharding(model, mesh, planner, True, False)
+            planner.plan.assert_not_called()
+            model_builder._plan_and_apply_sharding(model, mesh, planner, True, False, explicit_plan=True)
+            planner.plan.assert_called_once()
+            apply.assert_called_once()
 
     def test_from_config_binds_standard_hf_auto_model_parent(self):
         """Feature: remote-code lookup uses the standard AutoModel identity.

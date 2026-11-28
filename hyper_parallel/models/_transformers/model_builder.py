@@ -252,8 +252,9 @@ def _plan_and_apply_sharding(
     sharding_planner,
     is_hf_model: bool,
     validate_placement: bool,
+    *, explicit_plan: bool = False,
 ) -> tuple[nn.Module, Optional[dict]]:
-    """Plan parameter layouts and apply dual-mode sharding when requested."""
+    """Apply explicit execution boundaries even when all model-parallel axes are one."""
     model_sharding_requested = (
         mesh is not None
         and any(size > 1 for size in (mesh.tp_size, mesh.cp_size, mesh.ep_size))
@@ -261,7 +262,7 @@ def _plan_and_apply_sharding(
     if (
         sharding_planner is None
         or mesh is None
-        or (is_hf_model and not model_sharding_requested and not _has_module_owned_layouts(model))
+        or (is_hf_model and not explicit_plan and not model_sharding_requested and not _has_module_owned_layouts(model))
     ):
         return model, None
     if mesh.device_mesh is None:
@@ -772,6 +773,7 @@ def apply_model_infrastructure(
     # Steps 7-8: plan and apply parameter/activation layouts.
     model, source_shard_info = _plan_and_apply_sharding(
         model, mesh, sharding_planner, is_hf_model, validate_placement,
+        explicit_plan=bool(getattr(distributed_setup, "plan_overrides", None)),
     )
 
     # The joint graph applies activation recomputation after tracing.

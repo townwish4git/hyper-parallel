@@ -12,22 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Lazy architecture registration for sparse text training."""
+"""Register model-owned integration providers."""
+
+from typing import Any
 
 from torch import nn
 
-from hyper_parallel.components.modules.module_family import FamilyShardingContext, collect_family_modules
+from hyper_parallel.components.modules.module_family import collect_family_modules
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
-from hyper_parallel.models.registry import register_model_adapter
+from hyper_parallel.models.glm5_next.adapter import TRAINING_ARCHITECTURE
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
-def data_parallel_sharding(*, model: nn.Module, context: FamilyShardingContext) -> dict[str, ModuleShardingSpec]:
-    """Own non-attention parameters replicated over CP; FSDP owns their gradient reduction."""
-    if any(context.axis_sizes.get(axis, 1) != 1 for axis in ("tp", "ep", "pp")):
-        raise ValueError("Pooled sparse training supports FSDP and CP, with TP=EP=PP=1")
-    # Attention families own their complete parameter subtree. The root owns
-    # embedding, decoder norms/MLP and LM head, without duplicating that claim.
+def _sharding(*, model: nn.Module, context: Any) -> dict[str, ModuleShardingSpec]:
+    """Own replicated GLM parameters outside module-family sharding boundaries."""
+    del context
     owned = {id(parameter) for boundary in collect_family_modules(model)
              if boundary.info.resolved.sharding is not None for parameter in boundary.module.parameters()}
     return {"": ModuleShardingSpec(
@@ -36,9 +36,46 @@ def data_parallel_sharding(*, model: nn.Module, context: FamilyShardingContext) 
     )}
 
 
-MODEL_SPEC = ModelAdapterSpec(
-    sharding=data_parallel_sharding,
+def _load_validation():
+    """Load validation-only declarations lazily."""
+    from .validation import get_validation_spec  # pylint: disable=C0415
+
+    return get_validation_spec()
+
+
+def _fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
+    """Expose decoder, MTP and vision execution units to the common FSDP planner."""
+    return (
+        *(f"model.visual.blocks.{index}" for index in range(len(model.model.visual.blocks))),
+        *(f"model.language_model.layers.{index}" for index in range(len(model.model.language_model.layers))),
+    )
+
+
+def _fsdp_excluded_subtrees(model: Any) -> tuple[str, ...]:
+    """Reuse the declared vision and decoder units without automatic discovery."""
+    del model
+    return ("model.visual", "model.language_model")
+
+
+def _fsdp_order(model: Any, selected: tuple[str, ...]) -> tuple[str, ...]:
+    """Prefetch vision before the language decoder whenever both are present."""
+    order = _fsdp_wrap_modules(model)
+    return tuple(name for name in order if name in selected) + tuple(name for name in selected if name not in order)
+
+
+MODEL_ADAPTER_SPEC = ModelAdapterSpec(
     architecture="Glm5NextForConditionalGeneration",
     model_type="glm5_next",
+    sharding=_sharding,
+    validation=_load_validation,
+    fsdp_wrap_modules=_fsdp_wrap_modules,
+    fsdp_excluded_subtrees=_fsdp_excluded_subtrees,
+    fsdp_execution_order=_fsdp_order,
 )
-register_model_adapter(MODEL_SPEC)
+register_model_adapter(MODEL_ADAPTER_SPEC)
+
+register_custom_model(
+    TRAINING_ARCHITECTURE,
+    "hyper_parallel.models.glm5_next.modeling_glm5_next",
+    "Glm5NextForConditionalGeneration",
+)

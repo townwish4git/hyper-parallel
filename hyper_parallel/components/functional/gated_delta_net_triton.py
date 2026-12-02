@@ -20,6 +20,7 @@
 # pylint: disable=missing-module-docstring,missing-function-docstring
 # pylint: disable=abstract-method,arguments-differ
 
+from functools import lru_cache
 import warnings
 from typing import Any, Optional
 
@@ -1128,6 +1129,12 @@ def chunk_gated_delta_rule(
     return output, final_state
 
 
+@lru_cache
+def _state_summary_tile_size(device: torch.device) -> int:
+    """Use a narrower output tile to fit the Ascend 910B unified buffer."""
+    return 64 if "910B" in torch.npu.get_device_name(device) else 128
+
+
 def _validate_fixed_summary_shape(
     key_dim: int,
     value_dim: int,
@@ -1148,7 +1155,7 @@ def chunk_gated_delta_rule_state_summary_fwd(
     g: torch.Tensor,
     *,
     chunk_size: int = 64,
-    block_size: int = 128,
+    block_size: Optional[int] = None,
     output_transition: bool = True,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Return S and optionally M of ``state_out = M @ state_in + S``.
@@ -1163,7 +1170,7 @@ def chunk_gated_delta_rule_state_summary_fwd(
         u: Prepared value with shape [B,T,H,V].
         g: Chunk cumulative log-decay with shape [B,T,H].
         chunk_size: Number of tokens in each recurrent chunk.
-        block_size: Width of each output tile.
+        block_size: Optional override for the device-specific output tile width.
         output_transition: Whether the caller consumes the transition M.
 
     Returns:
@@ -1174,6 +1181,8 @@ def chunk_gated_delta_rule_state_summary_fwd(
     batch, seq_len, heads, key_dim = key.shape
     value_dim = u.shape[-1]
     _validate_fixed_summary_shape(key_dim, value_dim, chunk_size)
+    if block_size is None:
+        block_size = _state_summary_tile_size(key.device)
     if block_size not in (64, 128):
         raise ValueError(f"GDN state-summary block_size must be 64 or 128, got {block_size}.")
     if seq_len <= 0:
@@ -1288,7 +1297,8 @@ def chunk_gated_delta_rule_state_gradient_summary_bwd(
         device=query.device,
         dtype=torch.float32,
     )
-    gdn_state_grad_ext_kernel[(1, batch * heads)](
+    block_size = _state_summary_tile_size(key.device)
+    gdn_state_grad_ext_kernel[(triton.cdiv(value_dim, block_size), batch * heads)](
         query,
         key,
         w,
@@ -1302,7 +1312,7 @@ def chunk_gated_delta_rule_state_gradient_summary_bwd(
         K=key_dim,
         V=value_dim,
         BT=chunk_size,
-        BV=128,
+        BV=block_size,
         NT=triton.cdiv(seq_len, chunk_size),
     )
     return grad_state_ext

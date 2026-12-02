@@ -22,6 +22,7 @@ from unittest import TestCase
 import torch
 import yaml
 
+from hyper_parallel.core.fully_shard.utils import apply_to_tensors
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.models.qwen3_5.cp_batch import GDNCPDataCollator
@@ -70,6 +71,7 @@ class TestGDNCPBatch(TestCase):
                     pp_shared_data=False, dataloader_context=context,
                 )
                 model, loss = runtime(iter((batch,)))
+                model = apply_to_tensors(lambda tensor: tensor.clone(), model)
                 self.assertEqual(model["input_ids"].shape, (1, 63))
                 self.assertEqual(model["cu_seq_lens_q"], (0, 65, 125, 126))
                 self.assertEqual(model["cu_seq_lens_k"], model["cu_seq_lens_q"])

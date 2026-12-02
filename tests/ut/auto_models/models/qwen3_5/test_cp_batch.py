@@ -1,0 +1,78 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Cover Qwen3.6 GDN P2P recipe data preparation on CPU."""
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import TestCase
+
+import torch
+import yaml
+
+from hyper_parallel.data.constants import IGNORE_INDEX
+from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.trainer.config.data import DataLoaderConfig
+from hyper_parallel.trainer.config.resolver import resolve_component
+from tests.common.mark_utils import arg_mark
+
+_RECIPES = (Path(__file__).resolve().parents[5] / "hyper_parallel" / "models" / "qwen3_6_moe" / "recipes")
+
+
+def _load_batch_recipe(name: str) -> tuple[DataLoaderConfig, Mapping[str, Any]]:
+    """Resolve the recipe's data pipeline without importing model backends."""
+    recipe = yaml.safe_load((_RECIPES / name).read_text(encoding="utf-8"))
+    dataloader = resolve_component(recipe["dataloader"], annotation=DataLoaderConfig, path="$.dataloader")
+    return dataloader, recipe["dataset"]["data_config"]
+
+
+class TestGDNCPBatch(TestCase):
+    """Exercise configured collators and runtime adapters across CP slices."""
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_packed_recipe_preserves_document_boundaries(self) -> None:
+        """Feature: Multiple documents in one packed GDN P2P row.
+        Description: Prepare two CP slices with a document spanning the CP cut.
+        Expectation: Both slices use global document boundaries and document-relative positions.
+        """
+        dataloader, data_config = _load_batch_recipe("train_online_p2p_kv_allgather.yaml")
+        mesh = SimpleNamespace(cp_size=2, tp_size=1, sequence_parallel=False)
+        collate = dataloader.collate_fn.build(mesh_context=mesh, max_seq_len=data_config["max_seq_len"])
+        samples = [{"input_ids": torch.arange(length), "labels": torch.arange(1, length + 1)}
+                   for length in (65, 60)]
+        loader = dataloader.build(dataset=samples, collate_fn=collate, batch_size=2)
+        positions = torch.cat((torch.arange(65), torch.arange(60), torch.zeros(1, dtype=torch.long)))
+
+        batch = next(iter(loader))
+
+        self.assertEqual(batch["input_ids"].shape, (1, 126))
+        self.assertEqual(batch["cu_seq_lens"].tolist(), [0, 65, 125, 126])
+        self.assertEqual(batch["labels"][0, -1].item(), IGNORE_INDEX)
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                context = DataLoaderParallelContext(cp_rank=rank, cp_world_size=2)
+                runtime = dataloader.get_batch.build(
+                    mesh_context=mesh, device="cpu", tokenizer=None, data_config=data_config,
+                    pp_shared_data=False, dataloader_context=context,
+                )
+                model, loss = runtime(iter((batch,)))
+                self.assertEqual(model["input_ids"].shape, (1, 63))
+                self.assertEqual(model["cu_seq_lens_q"], (0, 65, 125, 126))
+                self.assertEqual(model["cu_seq_lens_k"], model["cu_seq_lens_q"])
+                offsets = (0, 63) if rank == 0 else (0, 2, 62, 63)
+                self.assertEqual(model["packed_sequence_info"].local_offsets, offsets)
+                torch.testing.assert_close(model["position_ids"][0], positions[rank * 63:(rank + 1) * 63])
+                self.assertEqual(loss["loss_mask"].sum().item(), 63 - rank)

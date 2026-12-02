@@ -159,9 +159,13 @@ def _configure_muon_ns(optimizer: Any, resolve_coefficients: Callable[..., Any],
                 "ns_epsilon across Muon parameter groups"
             )
     # Optional accelerator dependencies stay off the native factory and optimizer import paths.
-    if backend == "ascendc":
-        ascendc_ns = _import_module(".ascendc_ns", __name__)
-        optimizer.zeropower_fn = ascendc_ns.make_ascendc_newton_schulz(coefficients, epsilon=epsilon)
+    if backend == "multicore":
+        newton_schulz = _import_module("hyper_multicore").newton_schulz
+
+        def multicore_ns(inputs, steps):
+            return newton_schulz(inputs, coefficients=coefficients[:steps], epsilon=epsilon)
+
+        optimizer.zeropower_fn = multicore_ns
         return
     gram_module = _import_module("hyper_parallel.components.functional.gram_newton_schulz")
     optimizer.zeropower_fn = gram_module.make_gram_newton_schulz(
@@ -191,7 +195,7 @@ def get_hyper_optimizer(
         muon_ns_backend: ``"native"`` (default) preserves the configured Muon callback.
             ``"gram"`` uses the upstream Torch path on CPU/CUDA. ``"gram_quack"``
             enables Quack on Hopper/Blackwell CUDA and falls back to Torch on CPU
-            or other CUDA devices. ``"ascendc"`` uses fused BF16 steps for 64-aligned
+            or other CUDA devices. ``"multicore"`` uses fused BF16 steps for 64-aligned
             matrices on Ascend A2, A3, and A5. It uses native NS for other inputs.
             Optional backends bind the effective Muon group settings,
             require compatible coefficient prefixes and one epsilon across groups,
@@ -229,9 +233,9 @@ def get_hyper_optimizer(
 
         optimizer.step()
     """
-    if muon_ns_backend not in ("native", "gram", "gram_quack", "ascendc"):
+    if muon_ns_backend not in ("native", "gram", "gram_quack", "multicore"):
         raise ValueError(
-            f"muon_ns_backend must be 'native', 'gram', 'gram_quack', or 'ascendc', got {muon_ns_backend!r}"
+            f"muon_ns_backend must be 'native', 'gram', 'gram_quack', or 'multicore', got {muon_ns_backend!r}"
         )
     AdamW, Muon, ChainedOptimizer, detect_dtensor_backend, resolve_coefficients = _load_torch_optimizer_runtime()
 

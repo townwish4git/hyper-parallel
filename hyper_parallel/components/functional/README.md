@@ -20,65 +20,14 @@ query, key = apply_rotary_pos_emb(query, key, cos, sin)
 Use `apply_rotary_pos_emb_interleave` for Transformers models whose source
 attention calls the interleaved variant.
 
-## Ascend C symmetric GEMM
+## Fused Newton-Schulz for Muon
 
-`symmetric_gemm_mirror.out` computes a symmetric product such as `x @ x.mT`
-or the square of a symmetric matrix. It accepts 2D matrices or 3D batches in
-plain NPU storage, with a contiguous, non-aliasing output. All tensors must
-share the same FP16 or BF16 dtype and device. The operator is forward-only.
-
-The [kernel design guide (Chinese)](./_ascendc/symmetric_matmul/README.md) illustrates
-the triangular schedule, writeback paths, and Cube/Vector overlap in the fused Muon iteration.
-
-Source the target CANN `set_env.sh` and use a Python environment with matching
-`torch` and `torch_npu` packages installed. CMake and a C++20 compiler are required.
-In this environment, `pip install -e .` builds the two shared libraries next to
-the Python loader. `pip wheel .` and `bash build.sh` build them into the wheel,
-which can be installed on a machine with the matching SoC, CANN, and Torch stack.
-
-The build detects the SoC from the first visible NPU. Set
-`HYPER_PARALLEL_ASCEND_SOC` to build for a specific SoC or on a host without a
-visible NPU. Example targets are `Ascend910B3`, `Ascend910_9391`, and
-`Ascend950DT_9582`. Use a separate checkout for each SoC when installing
-editably. Automatic builds without a configured CANN environment, an installed
-Torch NPU stack, or a visible NPU produce the base package. Setting the SoC
-explicitly requires the build stack and allows compiling without a visible NPU.
-
-```python
-import torch
-import torch_npu
-
-from hyper_parallel.components.functional._ascendc.symmetric_matmul import ascendc_symmetric_gemm_out
-
-x = torch.randn(512, 1024, dtype=torch.bfloat16, device="npu")
-out = torch.empty(512, 512, dtype=x.dtype, device=x.device)
-symmetric_gemm_out = ascendc_symmetric_gemm_out()
-symmetric_gemm_out(x, x.mT, out=out)
-```
-
-The dispatcher submits one GEMM kernel on the current NPU stream. Cube
-computes the lower triangle by macro tiles and writes each diagonal macro
-tile in full. The two halves within a diagonal tile retain their computed
-values, including any rounding differences.
-
-On Ascend 950, Fixpipe writes each off-diagonal tile and its transpose
-directly from the same L0C accumulator using the same rounding. On A2 and
-A3, Vector mirrors off-diagonal tiles while Cube advances to the next
-tile. Tail padding or an unaligned output can require extra Torch operations.
-
-### Fused Newton-Schulz for Muon
-
-Set `muon_ns_backend="ascendc"` in `get_hyper_optimizer` to use HyperParallel's
-experimental fused BF16 Newton-Schulz backend on Ascend A2 (910B), A3 (910_93xx), and
-A5 (950PR/950DT). The HyperParallel wheel built for the target SoC includes
-the backend and the symmetric GEMM operator. Each iteration computes
-`X @ Xᵀ` and `A @ A` with symmetric GEMM, evaluates the polynomial, and
-updates the matrix in one kernel launch. On 950, both products use Fixpipe
-dual writeback for off-diagonal tiles, and the two vector cores each process
-one half of the polynomial tile pair. Muon handles input normalization and
-reuses the work buffers across iterations. Matrices and matrix batches with both
-dimensions divisible by 64 and within the indexing and stride limits use the
-fused path. Other inputs use the native Torch iteration.
+Select `muon_ns_backend="multicore"` in `get_hyper_optimizer` and install a
+HyperMulticore build that provides `hyper_multicore.newton_schulz`.
+The default `native` backend works without HyperMulticore.
+Eligible BF16 matrices use one fused kernel per iteration on ascend910b,
+ascend910_93 and ascend950. Other floating-point matrices use Torch.
+[HyperMulticore build and installation](https://github.com/mindspore-ai/hyper-multicore/blob/master/docs/build.md)
 
 ## MoE functions
 

@@ -201,7 +201,7 @@ training schedule. Resume with the same optimizer partition and head layout.
 ```python
 optimizer = get_hyper_optimizer(
     model, muon_params, adamw_params,
-    muon_ns_backend="ascendc",
+    muon_ns_backend="multicore",
 )
 ```
 
@@ -210,9 +210,9 @@ optimizer = get_hyper_optimizer(
 | `native`（默认） | 使用原生 Muon NS 或已配置的 `zeropower_fn`。 |
 | `gram` | 在 CPU 和 CUDA 上使用上游 Torch 算子。 |
 | `gram_quack` | 在 Hopper／Blackwell CUDA 上对符合条件的矩阵使用 Quack，CPU 和其他 CUDA 设备走 `gram` 路径。 |
-| `ascendc` | 在 Ascend A2、A3、A5 上对符合条件的 64 对齐 BF16 矩阵执行融合迭代，其他输入走原生 Muon NS。 |
+| `multicore` | 在 Ascend A2、A3、A5 上对符合条件的 64 对齐 BF16 矩阵执行融合迭代，其他输入走原生 Muon NS。 |
 
-`ascendc` 后端随目标 SoC 的 HyperParallel wheel 一起构建。[构建方式和输入要求](../../hyper_parallel/components/functional/README.md#fused-newton-schulz-for-muon)。
+`multicore` 后端需要安装与设备和框架匹配的 HyperMulticore。[构建方式和输入要求](../../hyper_parallel/components/functional/README.md#fused-newton-schulz-for-muon)。
 
 两个 Gram 选项均依赖 `gram-newton-schulz`，支持 CPU 和 CUDA 输入。
 传入 NPU 张量会报设备错误，依赖加载、编译或执行失败也会直接报错。

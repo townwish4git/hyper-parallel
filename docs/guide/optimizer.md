@@ -231,7 +231,7 @@ Set `muon_ns_backend` to select a backend. This example enables HyperParallel's 
 ```python
 optimizer = get_hyper_optimizer(
     model, muon_params, adamw_params,
-    muon_ns_backend="ascendc",
+    muon_ns_backend="multicore",
 )
 ```
 
@@ -240,9 +240,9 @@ optimizer = get_hyper_optimizer(
 | `native` (default) | Native Muon NS or a configured `zeropower_fn`. |
 | `gram` | Upstream Torch operations on CPU and CUDA. |
 | `gram_quack` | Quack on Hopper/Blackwell CUDA when eligible. Uses the `gram` path on CPU and other CUDA devices. |
-| `ascendc` | Fused BF16 steps for eligible 64-aligned matrices on Ascend A2, A3, and A5. Other inputs use native Muon NS. |
+| `multicore` | Fused BF16 steps for eligible 64-aligned matrices on Ascend A2, A3, and A5. Other inputs use native Muon NS. |
 
-The `ascendc` backend is built into the HyperParallel wheel for the target SoC. [Build instructions and supported inputs](../../hyper_parallel/components/functional/README.md#fused-newton-schulz-for-muon).
+The `multicore` backend requires a matching HyperMulticore installation. [Build instructions and supported inputs](../../hyper_parallel/components/functional/README.md#fused-newton-schulz-for-muon).
 
 Both Gram options require `gram-newton-schulz` and support CPU/CUDA inputs.
 NPU inputs raise a device error. Dependency loading, compilation, and execution

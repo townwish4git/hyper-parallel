@@ -22,6 +22,7 @@ from unittest import TestCase
 import torch
 import yaml
 
+import hyper_parallel
 from hyper_parallel.core.fully_shard.utils import apply_to_tensors
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
@@ -30,7 +31,7 @@ from hyper_parallel.trainer.config.data import DataLoaderConfig
 from hyper_parallel.trainer.config.resolver import resolve_component
 from tests.common.mark_utils import arg_mark
 
-_RECIPES = (Path(__file__).resolve().parents[5] / "hyper_parallel" / "models" / "qwen3_6_moe" / "recipes")
+_RECIPES = Path(hyper_parallel.__file__).resolve().parent / "models" / "qwen3_6_moe" / "recipes"
 
 
 def _load_batch_recipe(name: str) -> tuple[DataLoaderConfig, Mapping[str, Any], int]:

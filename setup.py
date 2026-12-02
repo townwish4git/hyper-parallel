@@ -256,6 +256,7 @@ if __name__ == '__main__':
             'hyper_parallel.components.functional._triton.gated_delta_net': ['GDN_LICENSE'],
             'hyper_parallel.components.functional._triton.kimi_delta_attention': ['KDA_README.md'],
             # Model adapter recipes + committed codegen reference bundles.
+            'hyper_parallel.models': ['qwen3_6_moe/recipes/*.yaml'],
             'hyper_parallel.models.qwen3_moe': [
                 'recipes/*.yaml', 'generated/*.json', 'generated/*.diff',
             ],

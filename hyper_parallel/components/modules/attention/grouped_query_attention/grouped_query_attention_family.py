@@ -101,6 +101,9 @@ def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, 
         raise ValueError("GQA head counts must be positive integers")
     if not isinstance(member.arguments.get("fuse_qkv", True), bool):
         raise TypeError("GQA fuse_qkv must be boolean")
+    _store_gqa_cp_options(config, module, {
+        name: value for name, value in member.arguments.items() if name in _DEFAULT_GQA_CP_OPTIONS
+    })
     options = _gqa_cp_options(config)
     if options["ulysses_cp_size"] * options["kv_cp_size"] * options["ring_cp_size"] != member.axis_sizes["cp"]:
         raise ValueError(

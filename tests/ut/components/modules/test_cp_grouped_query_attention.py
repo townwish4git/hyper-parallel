@@ -22,10 +22,11 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_parallel.components.modules import GatedGroupedQueryAttention, GroupedQueryAttention
-from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.components.modules.module_family import build_family, get_family_build_info
 from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
     CPGroupedQueryAttentionModule,
 )
+from tests.common.mark_utils import arg_mark
 
 
 class _SubMesh:
@@ -79,6 +80,17 @@ class TestCPGroupedQueryAttention(unittest.TestCase):
         for name, value in options.items():
             setattr(config, name, value)
         return config
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_resolved_family_applies_kv_allgather_options(self) -> None:
+        """Feature: GQA replacement through the common family resolver.
+        Description: Create a CP member with the KV size supplied as a family argument.
+        Expectation: Validation and the member use the specified KV AllGather size.
+        """
+        for family in (GroupedQueryAttention, GatedGroupedQueryAttention):
+            with self.subTest(family=family.__name__):
+                module = build_family(family, config=self._config(), context={"cp_size": 2}, kv_cp_size=2)
+                self.assertEqual(module.kv_cp_size, 2)
 
     def test_family_selects_cp_member_for_ring_domain(self):
         """The shared GQA family passes factorized Ring controls to its CP member."""

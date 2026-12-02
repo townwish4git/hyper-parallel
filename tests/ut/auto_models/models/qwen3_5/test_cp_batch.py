@@ -24,6 +24,7 @@ import yaml
 
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.models.qwen3_5.cp_batch import GDNCPDataCollator
 from hyper_parallel.trainer.config.data import DataLoaderConfig
 from hyper_parallel.trainer.config.resolver import resolve_component
 from tests.common.mark_utils import arg_mark
@@ -31,11 +32,11 @@ from tests.common.mark_utils import arg_mark
 _RECIPES = (Path(__file__).resolve().parents[5] / "hyper_parallel" / "models" / "qwen3_6_moe" / "recipes")
 
 
-def _load_batch_recipe(name: str) -> tuple[DataLoaderConfig, Mapping[str, Any]]:
+def _load_batch_recipe(name: str) -> tuple[DataLoaderConfig, Mapping[str, Any], int]:
     """Resolve the recipe's data pipeline without importing model backends."""
     recipe = yaml.safe_load((_RECIPES / name).read_text(encoding="utf-8"))
     dataloader = resolve_component(recipe["dataloader"], annotation=DataLoaderConfig, path="$.dataloader")
-    return dataloader, recipe["dataset"]["data_config"]
+    return dataloader, recipe["dataset"]["data_config"], recipe["training"]["micro_batch_size"]
 
 
 class TestGDNCPBatch(TestCase):
@@ -48,7 +49,7 @@ class TestGDNCPBatch(TestCase):
         Description: Prepare two CP slices with a document spanning the CP cut.
         Expectation: Both slices use global document boundaries and document-relative positions.
         """
-        dataloader, data_config = _load_batch_recipe("train_online_p2p_kv_allgather.yaml")
+        dataloader, data_config, _ = _load_batch_recipe("train_online_p2p_kv_allgather.yaml")
         mesh = SimpleNamespace(cp_size=2, tp_size=1, sequence_parallel=False)
         collate = dataloader.collate_fn.build(mesh_context=mesh, max_seq_len=data_config["max_seq_len"])
         samples = [{"input_ids": torch.arange(length), "labels": torch.arange(1, length + 1)}
@@ -76,3 +77,57 @@ class TestGDNCPBatch(TestCase):
                 self.assertEqual(model["packed_sequence_info"].local_offsets, offsets)
                 torch.testing.assert_close(model["position_ids"][0], positions[rank * 63:(rank + 1) * 63])
                 self.assertEqual(loss["loss_mask"].sum().item(), 63 - rank)
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_unpacked_recipe_keeps_independent_rows(self) -> None:
+        """Feature: Multiple rows in an unpacked GDN P2P micro-batch.
+        Description: Load variable-length conversations and prepare both CP slices.
+        Expectation: Each conversation occupies one row and padding never contributes to loss.
+        """
+        dataloader, data_config, configured_batch_size = _load_batch_recipe(
+            "train_online_p2p_kv_allgather_unpacked.yaml",
+        )
+        self.assertEqual(configured_batch_size, 2)
+        mesh = SimpleNamespace(cp_size=2, tp_size=1, sequence_parallel=False)
+        collate = dataloader.collate_fn.build(mesh_context=mesh, max_seq_len=data_config["max_seq_len"])
+        samples = [{"input_ids": torch.arange(length) + offset, "labels": torch.arange(1, length + 1) + offset}
+                   for length, offset in ((65, 0), (19, 100))]
+
+        for count in (1, configured_batch_size):
+            loader = dataloader.build(dataset=samples[:count], collate_fn=collate, batch_size=count)
+            batch = next(iter(loader))
+            self.assertEqual(batch["input_ids"].shape, (count, 128))
+            self.assertEqual(batch["cu_seq_lens"].tolist(), [row * 128 for row in range(count + 1)])
+            for row, sample in enumerate(samples[:count]):
+                length = sample["input_ids"].numel()
+                torch.testing.assert_close(batch["input_ids"][row, :length], sample["input_ids"])
+                self.assertEqual(batch["labels"][row, length:].unique().tolist(), [IGNORE_INDEX])
+            for rank in (0, 1):
+                with self.subTest(count=count, rank=rank):
+                    context = DataLoaderParallelContext(cp_rank=rank, cp_world_size=2)
+                    runtime = dataloader.get_batch.build(
+                        mesh_context=mesh, device="cpu", tokenizer=None, data_config=data_config,
+                        pp_shared_data=False, dataloader_context=context,
+                    )
+                    model, loss = runtime(iter((batch,)))
+                    start = rank * 64
+                    positions = torch.arange(start, start + 64).expand(count, -1)
+                    torch.testing.assert_close(model["position_ids"], positions)
+                    self.assertEqual(model["attention_mask"], {"full_attention": None, "linear_attention": None})
+                    self.assertNotIn("packed_sequence_info", model)
+                    labels = batch["labels"][:, start:start + 64]
+                    torch.testing.assert_close(model["shift_labels"], labels)
+                    torch.testing.assert_close(loss["loss_mask"].bool(), labels.ne(IGNORE_INDEX))
+
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+              card_mark="allcards", essential_mark="essential")
+    def test_unpacked_collator_rejects_multiple_documents_per_row(self) -> None:
+        """Feature: Document isolation in an unpacked GDN P2P batch.
+        Description: Submit two documents already packed into one row.
+        Expectation: The collator rejects the row before GDN can share its state across documents.
+        """
+        sample = {"input_ids": torch.arange(4), "labels": torch.arange(4),
+                  "cu_seq_lens": torch.tensor([0, 2, 4])}
+        with self.assertRaisesRegex(ValueError, "one conversation per batch row"):
+            GDNCPDataCollator()([sample])

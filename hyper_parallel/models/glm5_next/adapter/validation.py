@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from inspect import unwrap
 from typing import Any
 from unittest.mock import patch
 
@@ -46,7 +47,7 @@ class _HfPackedKDA(hf.Glm5NextTextLinearAttention):
             hidden_states: Concatenated representations of the packed documents.
             cu_seq_lens: Cumulative offsets for splitting the independent source calls.
         """
-        with patch.object(hf, "chunk_kimi_delta_attention", hf.recurrent_kimi_delta_attention):
+        with patch.object(hf, "chunk_kimi_delta_attention", unwrap(hf.recurrent_kimi_delta_attention)):
             forward = super().forward
             parts = [forward(hidden_states[:, lo:hi])
                      for lo, hi in zip(cu_seq_lens, cu_seq_lens[1:])]
@@ -162,7 +163,7 @@ def get_validation_spec() -> ModelValidationSpec:
         checkpoint=CheckpointValidationSpec(),
         data=DataValidationSpec(
             required_forward_fields=("input_ids", "packed_doc_bounds", "shift_labels", "mtp_labels"),
-            cp_replicated_forward_fields=("packed_doc_bounds", "pixel_values", "pixel_values_videos",
+            cp_replicated_forward_fields=("packed_doc_bounds", "loss_normalizer", "pixel_values", "pixel_values_videos",
                                           "image_grid_thw", "video_grid_thw"),
             modality_fields=("pixel_values", "pixel_values_videos"),
             modality_parameter_patterns=vision,

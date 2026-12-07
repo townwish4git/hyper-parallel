@@ -51,7 +51,7 @@ class Glm5NextLoss(ModelOutputLoss):
         """Return model losses with KL scaled by the full CP sample's token weight.
 
         Args:
-            model_output: Named losses normalized by the full input-token count.
+            model_output: Named loss contributions normalized by each objective's full-row target count.
             labels: Targets supplied by the Trainer.
             valid_token_count: Aligned token count for regular scalar model outputs.
 

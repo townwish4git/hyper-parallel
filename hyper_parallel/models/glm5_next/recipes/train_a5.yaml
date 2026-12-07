@@ -33,6 +33,8 @@ fsdp_config:
     reduce_dtype: float32
     cast_forward_inputs: false
     custom_params:
+      "model.language_model.layers.*.mlp.experts.gate_up_proj": {param_dtype: float32}
+      "model.language_model.layers.*.mlp.experts.down_proj": {param_dtype: float32}
       "model.language_model.layers.*.self_attn.conv1d.weight": {param_dtype: float32}
       "model.language_model.layers.*.self_attn.forget_gate.A_log": {param_dtype: float32}
       "model.language_model.layers.*.self_attn.forget_gate.dt_bias": {param_dtype: float32}

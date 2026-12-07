@@ -65,11 +65,13 @@ class Glm5NextBatch(OmniParallelBatch):
         shift_labels = future_positions(labels, offsets, 1, IGNORE_INDEX).masked_fill(~valid, IGNORE_INDEX)
         mtp_labels = future_positions(labels, offsets, 2, IGNORE_INDEX)
         next_valid = future_positions(valid, offsets, 1, 0)
+        mtp_labels = mtp_labels.masked_fill(~(valid & next_valid), IGNORE_INDEX)
         batch.update(
             attention_mask=valid,
             cu_seq_lens=torch.tensor(offsets, dtype=torch.int32, device=labels.device),
             shift_labels=shift_labels,
-            mtp_labels=mtp_labels.masked_fill(~(valid & next_valid), IGNORE_INDEX),
+            mtp_labels=mtp_labels,
+            loss_normalizer=torch.stack((shift_labels.ne(IGNORE_INDEX).sum(), mtp_labels.ne(IGNORE_INDEX).sum())),
         )
         return batch
 
@@ -77,7 +79,6 @@ class Glm5NextBatch(OmniParallelBatch):
         """Use the valid input-token budget for Trainer loss weighting."""
         model_inputs, loss_inputs = super()._split_model_and_loss_inputs(batch)
         valid = batch["attention_mask"]
-        # Both objectives use the full input-token budget, including prompt tokens.
         loss_inputs["shift_labels"] = torch.zeros_like(batch["shift_labels"]).masked_fill(~valid, IGNORE_INDEX)
         loss_inputs["loss_mask"] = valid
         return model_inputs, loss_inputs

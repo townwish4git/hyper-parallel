@@ -404,7 +404,7 @@ class GroupedExpertsModule(nn.Module):
         gate_up, down = gate_up.transpose(-2, -1), down.transpose(-2, -1)
         # Empty ranks avoid unsupported empty GMM calls while retaining gradients to both weights.
         fc1 = (grouped_matmul(hidden, gate_up, group_list=group_list)  # pylint: disable=not-callable
-               if hidden.shape[0] else hidden @ gate_up[0])
+               if hidden.shape[0] else hidden @ gate_up[0].to(hidden.dtype))
         if (self.config.swiglu_limit is not None or self.config.activation is not None
                 or self.config.activation_dtype != "input"):
             activated = self.apply_activation(*fc1.chunk(2, dim=-1), hidden.dtype)
@@ -415,7 +415,7 @@ class GroupedExpertsModule(nn.Module):
                 raise ValueError("before_fc2 requires differentiable slot routing weights")
             activated = (activated * routing_weights.unsqueeze(-1)).to(activated.dtype)
         return (grouped_matmul(activated, down, group_list=group_list)  # pylint: disable=not-callable
-                if hidden.shape[0] else activated @ down[0])
+                if hidden.shape[0] else activated @ down[0].to(activated.dtype))
 
     def combine(
         self, values: Tensor, send_splits: list[int] | None, recv_splits: list[int] | None, recv_inverse: Tensor | None,

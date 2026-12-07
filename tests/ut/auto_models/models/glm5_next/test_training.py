@@ -15,6 +15,7 @@
 """GLM training semantics for packed KDA, KPool distillation and label alignment."""
 
 from copy import deepcopy
+from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -197,10 +198,13 @@ class TestGlmTraining(unittest.TestCase):
         model = Glm5NextForConditionalGeneration(config).float()
         reference = hf.Glm5NextForConditionalGeneration(config).float()
         reference.load_state_dict({key: model.state_dict()[key] for key in reference.state_dict()})
-        tokens = torch.arange(2, 13).unsqueeze(0)
-        with patch.object(hf, "chunk_kimi_delta_attention", hf.recurrent_kimi_delta_attention):
+        tokens = torch.arange(2, 24).reshape(2, 11)
+        with patch.object(hf, "chunk_kimi_delta_attention", unwrap(hf.recurrent_kimi_delta_attention)):
             expected = reference(tokens, use_cache=False).logits
             actual = model(tokens, labels=tokens, use_cache=False)
+            packed = tokens.reshape(1, -1)
+            losses = model(packed, labels=packed, packed_doc_bounds=torch.tensor([0, 11, 22]), use_cache=False).loss
+        torch.testing.assert_close(sum(losses.values()), actual.loss)
         torch.testing.assert_close(actual.logits, expected)
         actual.loss.backward()
         mtp_grad = model.model.language_model.layers[-1].eh_proj.weight.grad
@@ -238,6 +242,7 @@ class TestGlmTraining(unittest.TestCase):
                 shard = slice(rank * 4, (rank + 1) * 4)
                 torch.testing.assert_close(model_inputs["shift_labels"], expected_shift[:, shard])
                 torch.testing.assert_close(model_inputs["mtp_labels"], expected_mtp[:, shard])
+                torch.testing.assert_close(model_inputs["loss_normalizer"], torch.tensor([4, 2]))
                 torch.testing.assert_close(model_inputs["packed_doc_bounds"], bounds)
                 torch.testing.assert_close(model_inputs["pixel_values"], media)
                 count = valid[:, shard].sum()
@@ -296,7 +301,7 @@ class TestGlmTraining(unittest.TestCase):
         reference = hf.Glm5NextTextLinearAttention(config, 0)
         reference.load_state_dict(candidate.state_dict())
         x = torch.randn(1, 17, getattr(config, "hidden_size"), generator=self.generator, requires_grad=True)
-        with patch.object(hf, "chunk_kimi_delta_attention", hf.recurrent_kimi_delta_attention):
+        with patch.object(hf, "chunk_kimi_delta_attention", unwrap(hf.recurrent_kimi_delta_attention)):
             expected = torch.cat((reference(x[:, :9]), reference(x[:, 9:])), dim=1)
         dy = torch.randn(expected.shape, generator=self.generator)
         expected_gradient, = torch.autograd.grad(expected, x, dy)

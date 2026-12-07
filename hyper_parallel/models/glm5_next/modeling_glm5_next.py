@@ -350,7 +350,7 @@ class Glm5NextForConditionalGeneration(hf.Glm5NextForConditionalGeneration):
         if labels is None and shift_labels is None:
             return Glm5NextTrainingOutput(logits=self.lm_head(hidden))
         if shift_labels is None:
-            if start != 0 or stop != input_ids.shape[1]:
+            if (start, stop) != (0, input_ids.shape[1]):
                 raise ValueError("GLM context parallelism requires targets aligned before sharding")
             if attention_mask is not None:
                 labels = labels.masked_fill(~attention_mask.bool(), IGNORE_INDEX)
@@ -358,10 +358,7 @@ class Glm5NextForConditionalGeneration(hf.Glm5NextForConditionalGeneration):
             mtp_labels = future_positions(labels, layout.offsets, 2, IGNORE_INDEX)
         next_embedding = future_positions(captured.embedding, layout.offsets, 1, 0)[:, start:stop]
         prediction = self._predict_packed_mtp(hidden, next_embedding, layout)
-        if loss_normalizer is None:
-            loss_normalizer = (input_ids.new_tensor(input_ids.shape[1]) if attention_mask is None
-                               else attention_mask.bool().sum())
-        return self._losses(hidden, prediction, shift_labels, mtp_labels, loss_normalizer.clamp_min(1))
+        return self._losses(hidden, prediction, shift_labels, mtp_labels, loss_normalizer)
 
     def _predict_packed_mtp(
         self, hidden: torch.Tensor, next_embedding: torch.Tensor, layout: DecoderInput,
@@ -381,17 +378,22 @@ class Glm5NextForConditionalGeneration(hf.Glm5NextForConditionalGeneration):
 
     def _losses(
         self, hidden: torch.Tensor, prediction: torch.Tensor, shift_labels: torch.Tensor,
-        mtp_labels: torch.Tensor, normalizer: torch.Tensor,
+        mtp_labels: torch.Tensor, normalizer: torch.Tensor | None,
     ) -> Glm5NextTrainingOutput:
         main_sum = chunked_cross_entropy(hidden, shift_labels, self.lm_head.weight, self.ce_chunk_size)
         mtp_sum = chunked_cross_entropy(prediction, mtp_labels, self.lm_head.weight, self.ce_chunk_size)
+        lm_tokens = shift_labels.ne(IGNORE_INDEX).sum()
+        mtp_tokens = mtp_labels.ne(IGNORE_INDEX).sum()
+        if normalizer is None:
+            normalizer = torch.stack((lm_tokens, mtp_tokens))
+        lm_norm, mtp_norm = normalizer.expand(2).clamp_min(1).unbind()
         return Glm5NextTrainingOutput(
             loss={
-                "foundation_loss": main_sum / normalizer,
-                "foundation_loss_mtp": mtp_sum * self.mtp_weight / normalizer,
+                "foundation_loss": main_sum / lm_norm,
+                "foundation_loss_mtp": mtp_sum * self.mtp_weight / mtp_norm,
             },
             extra_metrics={
-                "glm_lm_tokens": (shift_labels != IGNORE_INDEX).sum().float(),
-                "glm_mtp_tokens": (mtp_labels != IGNORE_INDEX).sum().float(),
+                "glm_lm_tokens": lm_tokens.float(),
+                "glm_mtp_tokens": mtp_tokens.float(),
             },
         )

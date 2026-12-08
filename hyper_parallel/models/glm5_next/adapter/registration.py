@@ -43,6 +43,13 @@ def _load_validation():
     return get_validation_spec()
 
 
+def _load_encoder_parallel():
+    """Load vision boundaries and the Encoder-DP/CP bridge lazily."""
+    from .distributed.encoder_parallel import get_encoder_parallel_spec  # pylint: disable=C0415
+
+    return get_encoder_parallel_spec()
+
+
 def _fsdp_wrap_modules(model: Any) -> tuple[str, ...]:
     """Expose decoder, MTP and vision execution units to the common FSDP planner."""
     return (
@@ -68,6 +75,7 @@ MODEL_ADAPTER_SPEC = ModelAdapterSpec(
     model_type="glm5_next",
     sharding=_sharding,
     validation=_load_validation,
+    encoder_parallel=_load_encoder_parallel,
     fsdp_wrap_modules=_fsdp_wrap_modules,
     fsdp_excluded_subtrees=_fsdp_excluded_subtrees,
     fsdp_execution_order=_fsdp_order,

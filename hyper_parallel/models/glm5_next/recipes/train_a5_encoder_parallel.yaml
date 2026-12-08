@@ -1,0 +1,173 @@
+model:
+  _target_: hyper_parallel.models.glm5_next.adapter.build.build_glm5_next
+  config_path: examples/training_demo/glm5_next/config_a5.json
+  mtp_weight: 0.1
+  trust_remote_code: false
+
+model_init_dtype: float32
+
+training:
+  epochs: 1
+  max_steps: 12
+  eval_iters: 0
+  global_batch_size: 4
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: true
+
+accelerator:
+  tp_size: 1
+  cp_size: 2
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  encoder_parallel:
+    # Split each image's patches across the two CP ranks that hold its decoder
+    # span. The vision tower has two attention heads, so encoder_cp_size cannot
+    # exceed 2 without shrinking the head count.
+    enabled: true
+    encoder_cp_size: 2
+    # Optional GLM-5.3 bridge extensions, off by default:
+    #   balance_cost: encoder_flops      # FLOPs-weighted Encoder-DP buckets
+    #   projector_mode: sharded_dispatch # spatially sharded aligner projection
+
+fsdp_config:
+  dp_shard_size: 2
+  edp_shard_size: 1
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+    custom_params:
+      "model.language_model.layers.*.self_attn.conv1d.weight": {param_dtype: float32}
+      "model.language_model.layers.*.self_attn.forget_gate.A_log": {param_dtype: float32}
+      "model.language_model.layers.*.self_attn.forget_gate.dt_bias": {param_dtype: float32}
+      "model.language_model.layers.*.*_hc.fn": {param_dtype: float32}
+      "model.language_model.layers.*.*_hc.base": {param_dtype: float32}
+      "model.language_model.layers.*.*_hc.scale": {param_dtype: float32}
+
+ops:
+  causal_conv1d: native
+  kda: native
+  moe_token_reorder: native
+  pooled_indexer: native
+  block_sparse_attention: native
+  pooled_indexer_kl: native
+
+plan_overrides:
+  - match: "model.language_model.layers.*.self_attn"
+    replace:
+      kind: module
+      source_type: transformers.models.glm5_next.modeling_glm5_next.Glm5NextTextLinearAttention
+      implementation: hyper_parallel.models.glm5_next.adapter.context_parallel.replace_kda
+  - match: "model.language_model.layers.*.self_attn"
+    replace:
+      kind: module
+      source_type: transformers.models.glm5_next.modeling_glm5_next.Glm5NextTextAttention
+      implementation:
+        _target_: hyper_parallel.components.modules.KPoolSparseAttention
+        indexer_loss_coeff: 0.01
+        query_chunk_size: 128
+  - match: "model.language_model.packed_attention_inputs"
+    replace:
+      kind: method
+      implementation: hyper_parallel.models.glm5_next.adapter.context_parallel.replace_packed_attention_inputs
+  - match: "model.prepare_training_inputs"
+    when: cp
+    replace:
+      kind: method
+      implementation: hyper_parallel.models.glm5_next.adapter.context_parallel.replace_training_inputs
+  - match: "model.visual.patch_embed"
+    replace:
+      kind: module
+      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_vision_patch_embedding
+  # Encoder Parallel owns this FQN: the runtime requires every matched module to
+  # be an instance of the adapter's replacement type. The class subclasses the
+  # trunk fused attention, so encoder-disabled runs stay bit-identical.
+  - match: "model.visual.blocks.*.attn"
+    replace:
+      kind: module
+      implementation: hyper_parallel.models.glm5_next.adapter.distributed.encoder_parallel.replace_vision_attention
+  - match:
+      - "model.language_model.layers.*.attn_hc"
+      - "model.language_model.layers.*.ffn_hc"
+    replace:
+      kind: module
+      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_mhc
+  - match:
+      - "model.language_model.layers.[012].mlp"
+      - "model.language_model.layers.*.mlp.shared_experts"
+    replace:
+      kind: module
+      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_ffn
+  - match: "model.language_model.layers.*.mlp.experts"
+    replace:
+      kind: module
+      implementation: hyper_parallel.components.modules.GroupedExperts
+  - match: "model.language_model.layers.*.mlp.experts.unpermute"
+    replace:
+      kind: method
+      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_expert_token_restore
+
+dataset:
+  _target_: hyper_parallel.models.glm5_next.adapter.replay.build_replay_dataset
+  data_path: /path/to/local/replay.safetensors
+  training_mode: sft
+  model_assets:
+    _target_: hyper_parallel.models.glm5_next.adapter.replay.build_replay_assets
+    pretrained_model_name_or_path: /path/to/local/GLM-5.3-Flash
+  data_transform:
+    _target_: hyper_parallel.models.glm5_next.adapter.replay.Glm5NextReplayTransform
+  data_config:
+    max_seq_len: 2048
+    # Opt in to global decoder image spans. Encoder Parallel scatters visual
+    # features by global span, so the data side must record each image start
+    # before CP sharding slices the row. Remove this key to reproduce the
+    # trunk batch exactly.
+    image_token_id: 154854
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  get_batch:
+    _target_: hyper_parallel.models.glm5_next.adapter.data.Glm5NextBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.glm5_next.adapter.data.Glm5NextRuntimeInputs
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+  sampler_type: single
+  use_background_prefetcher: false
+
+loss_fn:
+  _target_: hyper_parallel.models.glm5_next.adapter.loss.Glm5NextLoss
+
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.AdamW
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-5
+    adamw_weight_decay: 0.01
+    adamw_betas: [0.9, 0.999]
+    adamw_eps: 1.0e-8
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr_warmup_steps: 1
+    min_lr: 0.0
+
+checkpoint:
+  checkpoint_dir: ./output/training_demo/glm5_next/checkpoints_encoder_parallel
+  save_ckpt: true
+  save_steps: 0
+  save_epochs: 0
+  save_consolidated: none
+  save_optimizer: true
+  save_train_state: true
+  save_extra_state_per_rank: true
+  restore_optimizer: true
+  restore_train_state: true
+  restore_dataloader_state: true

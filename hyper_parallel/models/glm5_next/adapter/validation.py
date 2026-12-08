@@ -142,6 +142,35 @@ def _trainer_topology(case: Mapping[str, Any]) -> bool:
     return case.get("tp", 1) == case.get("pp", 1) == 1 and case.get("cp", 1) in (1, 2)
 
 
+def _vision_attention_consistency(model: nn.Module, context: Any) -> dict[str, Any] | None:
+    """Require encoder-parallel vision attention to be all-or-none.
+
+    The trunk recipe replaces visual attention with the fused implementation,
+    while the encoder-parallel recipe replaces it with the adapter subclass.
+    A partially replaced tower would still run but silently leave part of the
+    vision work unsharded, so only an all-or-none state is accepted. A tower
+    with no adapter attention at all keeps the trunk behavior and passes.
+
+    Args:
+        model: Final built model tree.
+        context: Validation context, unused.
+    """
+    from hyper_parallel.models.glm5_next.adapter.distributed.encoder_parallel import (  # pylint: disable=C0415
+        Glm5NextEncoderParallelAttention,
+    )
+
+    del context
+    replaced: list[str] = []
+    native: list[str] = []
+    for name, module in model.named_modules():
+        if not name.startswith("model.visual.blocks.") or not name.endswith(".attn"):
+            continue
+        (replaced if isinstance(module, Glm5NextEncoderParallelAttention) else native).append(name)
+    if replaced and native:
+        return {"encoder_parallel": replaced, "remaining": native}
+    return None
+
+
 def get_validation_spec() -> ModelValidationSpec:
     """Return structural, parity and end-to-end observables for GLM-5.3-Flash."""
     layers = "model.language_model.layers."
@@ -159,12 +188,18 @@ def get_validation_spec() -> ModelValidationSpec:
                              _nope_inputs, _copy_weights, required_parameter_patterns=("kv_b_proj.weight",)),
         ),
         parameter_probes=tuple(ParameterProbeSpec(match) for match in probes),
-        state_invariants=(StateInvariantSpec("released_crop_roles", _train_structure, phase="structure"),),
+        state_invariants=(
+            StateInvariantSpec("released_crop_roles", _train_structure, phase="structure"),
+            StateInvariantSpec("vision_attention_replacement_consistency", _vision_attention_consistency,
+                               phase="structure"),
+        ),
         checkpoint=CheckpointValidationSpec(),
         data=DataValidationSpec(
             required_forward_fields=("input_ids", "packed_doc_bounds", "shift_labels", "mtp_labels"),
-            cp_replicated_forward_fields=("packed_doc_bounds", "loss_normalizer", "pixel_values", "pixel_values_videos",
-                                          "image_grid_thw", "video_grid_thw"),
+            cp_replicated_forward_fields=(
+                "packed_doc_bounds", "loss_normalizer", "pixel_values", "pixel_values_videos",
+                "image_grid_thw", "image_token_starts", "video_grid_thw",
+            ),
             modality_fields=("pixel_values", "pixel_values_videos"),
             modality_parameter_patterns=vision,
             labels_are_shifted=True,

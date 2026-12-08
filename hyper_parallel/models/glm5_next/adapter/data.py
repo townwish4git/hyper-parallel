@@ -25,6 +25,7 @@ from hyper_parallel.data.batching import OmniParallelBatch
 from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter, RuntimeInputContext
 from hyper_parallel.data.constants import IGNORE_INDEX, OMNI_CP_TOKEN_FIELDS
 from hyper_parallel.data.parallel import CPBatchSharder, DataLoaderParallelContext
+from hyper_parallel.models.glm5_next.adapter.image_metadata import derive_image_token_starts
 from hyper_parallel.models.glm5_next.modeling_glm5_next import document_bounds, future_positions
 
 
@@ -42,6 +43,7 @@ class Glm5NextBatch(OmniParallelBatch):
             data_config: Mapping[str, Any] | None = None,
     ) -> None:
         """Initialize Omni transport with GLM's two additional CP token fields."""
+        self._data_config = dict(data_config or {})
         super().__init__(
             mesh_context=mesh_context,
             device=device,
@@ -73,6 +75,9 @@ class Glm5NextBatch(OmniParallelBatch):
             mtp_labels=mtp_labels,
             loss_normalizer=torch.stack((shift_labels.ne(IGNORE_INDEX).sum(), mtp_labels.ne(IGNORE_INDEX).sum())),
         )
+        starts = derive_image_token_starts(batch, self._data_config)
+        if starts is not None:
+            batch["image_token_starts"] = starts
         return batch
 
     def _split_model_and_loss_inputs(self, batch: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

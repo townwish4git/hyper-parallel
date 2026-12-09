@@ -152,10 +152,10 @@ class QwenVisionBridge:
             batch: Decoder tokens and the corresponding image payload and grids.
         """
         tokens = batch.get("vlm_global_input_ids", batch["input_ids"])
-        if tokens.ndim != 2 or tokens.shape[0] != 1:
-            raise ValueError("Qwen encoder parallel requires a single unpacked sample")
+        if tokens.ndim != 2 or tokens.shape[0] < 1:
+            raise ValueError("Qwen encoder parallel requires nonempty unpacked rows")
         self._validate_image_batch(batch)
-        positions = (tokens[0] == self.image_token_id).nonzero().flatten().tolist()
+        positions = (tokens == self.image_token_id).nonzero().tolist()
         pixels, grids = (batch.get(name) for name in self.input_fields)
         if pixels is None and grids is None:
             if positions:
@@ -167,9 +167,9 @@ class QwenVisionBridge:
             length = self._image_patch_count(temporal, height, width)
             rows = length // self.merge_size ** 2
             span = positions[token_offset:token_offset + rows]
-            if len(span) != rows or span != list(range(span[0], span[0] + rows)):
+            if len(span) != rows or span != [[span[0][0], start] for start in range(span[0][1], span[0][1] + rows)]:
                 raise ValueError("Image token span is truncated or does not match image_grid_thw")
-            items.append(EncoderWorkItem(index, 0, length, rows, span[0], rows, offset, offset + length,
+            items.append(EncoderWorkItem(index, span[0][0], length, rows, span[0][1], rows, offset, offset + length,
                                          {"grid": (temporal, height, width)}))
             offset += length
             token_offset += rows

@@ -12,4 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""glm5_next model integration package."""
+"""GLM5 Next native training model."""
+
+TRAINING_ARCHITECTURE = "Glm5NextTrainingForConditionalGeneration"

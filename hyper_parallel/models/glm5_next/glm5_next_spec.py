@@ -21,13 +21,17 @@ from torch import nn
 from hyper_parallel.components.modules.module_family import collect_family_modules
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
-from hyper_parallel.models.glm5_next.adapter import TRAINING_ARCHITECTURE
-from hyper_parallel.models.registry import register_custom_model, register_model_adapter
+from hyper_parallel.models.glm5_next import TRAINING_ARCHITECTURE
+from hyper_parallel.models.registry import register_custom_model
 
 
 def _sharding(*, model: nn.Module, context: Any) -> dict[str, ModuleShardingSpec]:
     """Own replicated GLM parameters outside module-family sharding boundaries."""
-    del context
+    if context.axis_sizes.get("tp", 1) != 1 or context.axis_sizes.get("pp", 1) != 1:
+        raise ValueError("GLM training currently requires TP1/PP1")
+    cp = model.model.cp
+    if context.axis_sizes.get("cp", 1) != (1 if cp is None else cp.size):
+        raise ValueError("Construct GLM with build_glm5_next so CP receives the job context before sharding")
     owned = {id(parameter) for boundary in collect_family_modules(model)
              if boundary.info.resolved.sharding is not None for parameter in boundary.module.parameters()}
     return {"": ModuleShardingSpec(
@@ -63,7 +67,7 @@ def _fsdp_order(model: Any, selected: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(name for name in order if name in selected) + tuple(name for name in selected if name not in order)
 
 
-MODEL_ADAPTER_SPEC = ModelAdapterSpec(
+MODEL_SPEC = ModelAdapterSpec(
     architecture="Glm5NextForConditionalGeneration",
     model_type="glm5_next",
     sharding=_sharding,
@@ -72,7 +76,6 @@ MODEL_ADAPTER_SPEC = ModelAdapterSpec(
     fsdp_excluded_subtrees=_fsdp_excluded_subtrees,
     fsdp_execution_order=_fsdp_order,
 )
-register_model_adapter(MODEL_ADAPTER_SPEC)
 
 register_custom_model(
     TRAINING_ARCHITECTURE,

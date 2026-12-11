@@ -14,18 +14,19 @@
 # ============================================================================
 """GLM training semantics for packed KDA, KPool distillation and label alignment."""
 
-from copy import deepcopy
+import unittest
 from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
-import unittest
 from unittest.mock import patch
 
 import pytest
 import torch
+import yaml
 
 hf = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+
 
 # GLM is optional on releases of Transformers that precede the native model.
 # pylint: disable=wrong-import-position
@@ -33,44 +34,42 @@ from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
 
 from hyper_parallel.components.checkpoint.weight_conversion import get_model_conversion_mapping
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
-from hyper_parallel.components.modules import KPoolSparseAttention
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.cp_kpool_sparse_attention import (
     CPKPoolSparseAttentionModule,
 )
-from hyper_parallel.components.ops import ops
+from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_sparse_attention import (
+    KPoolSparseAttentionModule,
+)
+from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
+    GroupedExpertsConfig,
+    GroupedExpertsModule,
+)
+from hyper_parallel.components.ops import moe_token_restore, ops
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
-from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh, MeshContext
+from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
 from hyper_parallel.models.build_options import FSDP2Config
-from hyper_parallel.models.glm5_next.adapter.build import load_config
-from hyper_parallel.models.glm5_next.adapter.context_parallel import (
-    Glm5NextCPKDA, replace_kda, replace_packed_attention_inputs,
+from hyper_parallel.models.glm5_next.build import build_glm5_next, load_config
+from hyper_parallel.models.glm5_next.components.linear_attention import Glm5NextCPKDA, Glm5NextPackedKDA
+from hyper_parallel.models.glm5_next.data import Glm5NextBatch, Glm5NextRuntimeInputs
+from hyper_parallel.models.glm5_next.modeling_glm5_next import (
+    Glm5NextForConditionalGeneration,
+    Glm5NextTextDecoderLayer,
+    Glm5NextTextMoE,
+    GlmMhc,
+    GlmVisionAttention,
+    GlmVisionPatchEmbed,
 )
-from hyper_parallel.models.glm5_next.adapter.data import Glm5NextBatch, Glm5NextRuntimeInputs
-from hyper_parallel.models.glm5_next.adapter.linear_attention import Glm5NextPackedKDA
-from hyper_parallel.models.glm5_next.adapter.replacements import (
-    GlmMhc, GlmVisionAttention, replace_expert_token_restore, replace_vision_patch_embedding,
-)
-from hyper_parallel.models.glm5_next.modeling_glm5_next import Glm5NextForConditionalGeneration
-from hyper_parallel.models.replacement import (
-    MethodReplacementSpec, ModuleReplacementRequest, apply_method_replacements,
-    apply_module_replacements, compile_module_replacements,
-)
+from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
+from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
+from tests.common.grouped_experts_family import cpu_grouped_matmul, cpu_token_permute
 from tests.common.mark_utils import arg_mark
 
-
 _CONFIG = Path(__file__).resolve().parents[5] / "examples/training_demo/glm5_next/config_a5.json"
-_ATTENTION = ("model.language_model.layers.*.self_attn",)
-
-
-def _attention_plan(model: torch.nn.Module, coefficient: float = 0.0):
-    requests = (
-        ModuleReplacementRequest(match=_ATTENTION, target=replace_kda, module_type=hf.Glm5NextTextLinearAttention),
-        ModuleReplacementRequest(match=_ATTENTION, target=KPoolSparseAttention, module_type=hf.Glm5NextTextAttention,
-                                 kwargs={"indexer_loss_coeff": coefficient}),
-    )
-    return compile_module_replacements(model, overrides=requests)
 
 
 class TestGlmTraining(unittest.TestCase):
@@ -79,10 +78,15 @@ class TestGlmTraining(unittest.TestCase):
     def setUp(self) -> None:
         """Use the released crop and portable operator backends."""
         self.config = load_config(str(_CONFIG))
+        for name, implementation in (("grouped_matmul", cpu_grouped_matmul), ("moe_token_permute", cpu_token_permute)):
+            mock = patch("hyper_parallel.components.modules.moe.grouped_experts.grouped_experts." + name,
+                         implementation)
+            mock.start()
+            self.addCleanup(mock.stop)
         self.old_backends = ops.get_backends()
         ops.set_backends({
             "attention": "native", "block_sparse_attention": "native", "kda": "native",
-            "pooled_indexer": "native", "pooled_indexer_kl": "native",
+            "pooled_indexer": "native", "pooled_indexer_kl": "native", "moe_token_reorder": "native",
         })
         self.addCleanup(ops.set_backends, self.old_backends)
         self.generator = torch.Generator().manual_seed(713)
@@ -117,13 +121,13 @@ class TestGlmTraining(unittest.TestCase):
         self.assertEqual(len(layers), 46)
         self.assertEqual(len(model.model.visual.blocks), 24)
         # pylint: disable=unidiomatic-typecheck
-        self.assertEqual(sum(type(layer.self_attn) is hf.Glm5NextTextLinearAttention for layer in layers), 34)
-        self.assertEqual(sum(type(layer.self_attn) is hf.Glm5NextTextAttention for layer in layers), 12)
+        self.assertEqual(sum(type(layer.self_attn) is Glm5NextPackedKDA for layer in layers), 34)
+        self.assertEqual(sum(isinstance(layer.self_attn, KPoolSparseAttentionModule) for layer in layers), 12)
         # pylint: enable=unidiomatic-typecheck
-        self.assertEqual(sum(isinstance(layer.mlp, hf.Glm5NextTextMoE) for layer in layers), 43)
+        self.assertEqual(sum(isinstance(layer.mlp, Glm5NextTextMoE) for layer in layers), 43)
         self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 371_822_658)
         self.assertIsNot(model.lm_head.weight, model.get_input_embeddings().weight)
-        self.assertIs(type(layers[0]), hf.Glm5NextTextDecoderLayer)
+        self.assertIs(type(layers[0]), Glm5NextTextDecoderLayer)
         state = model.state_dict()
         upstream_state = upstream.state_dict()
         self.assertTrue(all(state[name].shape == value.shape for name, value in upstream_state.items()))
@@ -163,26 +167,22 @@ class TestGlmTraining(unittest.TestCase):
         """Verify cp attention replacement.
 
         Feature: CP attention replacement.
-        Description: Install the CP attention modules using a simulated mesh.
-        Expectation: The replacement preserves parameter identity and checkpoint names.
+        Description: Directly construct CP attention modules using a simulated mesh.
+        Expectation: Local and CP models expose identical checkpoint names.
         """
         with torch.device("meta"):
             model = Glm5NextForConditionalGeneration(self.config)
         original_keys = model.state_dict().keys()
-        original_params = dict(model.named_parameters())
-        mesh = SimpleNamespace(cp_size=2, cp_mesh=object())
-        plan = _attention_plan(model)
-        with patch("hyper_parallel.models.glm5_next.adapter.context_parallel.CPContext",
-                   return_value=SimpleNamespace(size=2, rank=1)):
-            model, _ = apply_module_replacements(model, plan, context={"mesh": mesh, "cp_size": mesh.cp_size})
+        mesh = SimpleNamespace(cp_size=2, cp_mesh=LogicalDeviceMesh(("cp",), (2,)),
+                               tp_size=1, ep_size=1, pp_size=1)
+        with torch.device("meta"):
+            model = Glm5NextForConditionalGeneration(self.config, context={"mesh": mesh, "cp_size": 2})
 
         layers = model.model.language_model.layers
         self.assertIsInstance(layers[0].self_attn, Glm5NextCPKDA)
         self.assertIsInstance(layers[3].self_attn, CPKPoolSparseAttentionModule)
         self.assertIsInstance(layers[-1].self_attn, CPKPoolSparseAttentionModule)
         self.assertEqual(model.state_dict().keys(), original_keys)
-        for name, parameter in model.named_parameters():
-            self.assertIs(parameter, original_params[name])
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0", card_mark="onecard", essential_mark="essential",
@@ -261,10 +261,6 @@ class TestGlmTraining(unittest.TestCase):
         config = self._small_config(vocab_size=64)
         config.text_config.index_topk = 8
         model = Glm5NextForConditionalGeneration(config).float()
-        model, _ = apply_module_replacements(model, _attention_plan(model, 0.01))
-        rule = MethodReplacementSpec(match="model.language_model.packed_attention_inputs",
-                                     factory=replace_packed_attention_inputs)
-        apply_method_replacements(model, (rule,))
         ids = torch.arange(2, 35).unsqueeze(0)
         mask = torch.ones_like(ids, dtype=torch.bool)
         mask[:, 7] = False
@@ -318,15 +314,16 @@ class TestGlmTraining(unittest.TestCase):
         plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0", card_mark="onecard", essential_mark="essential",
     )
     def test_vision_patch_embedding_preserves_projection_gradients(self) -> None:
-        """Compare the recipe's linear patch projection against the Transformers convolution."""
+        """Compare the recipe's linear patch projection against the Transformers convolution.
+
+        Feature: Visual patch projection.
+        Description: Compare direct linear projection with HF Conv3d.
+        Expectation: Outputs and input/parameter gradients agree.
+        """
         reference = hf.Glm5NextVisionPatchEmbed(self.config.vision_config)
-        source = deepcopy(reference)
-        model = torch.nn.ModuleDict({"patch_embed": source})
-        weight = source.proj.weight
-        request = ModuleReplacementRequest(match=("patch_embed",), target=replace_vision_patch_embedding)
-        model, _ = apply_module_replacements(model, compile_module_replacements(model, overrides=(request,)))
-        candidate = model["patch_embed"]
-        self.assertIs(candidate.proj.weight, weight)
+        candidate = GlmVisionPatchEmbed(self.config.vision_config)
+        candidate.load_state_dict(reference.state_dict())
+        weight = reference.proj.weight
         self.assertEqual(candidate.state_dict().keys(), reference.state_dict().keys())
 
         patches = torch.randn(3, weight[0].numel(), generator=self.generator)
@@ -347,12 +344,17 @@ class TestGlmTraining(unittest.TestCase):
         plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0", card_mark="onecard", essential_mark="essential",
     )
     def test_expert_token_restore_preserves_slot_order_and_gradients(self) -> None:
-        """Restore NPU-style inverse indices with finite output and router gradients."""
-        module = torch.nn.Identity()
-        module.config = SimpleNamespace(hidden_size=3, routing_weight_mode="output")
-        restore = replace_expert_token_restore(
-            module=module, method_fqn="experts.unpermute", original_method=module.forward, context={},
-        )
+        """Restore NPU-style inverse indices with finite output and router gradients.
+
+        Feature: Expert token restoration.
+        Description: Evaluate native weighted restoration with inverse slot indices.
+        Expectation: Slot order and route-weight gradients match explicit indexing.
+        """
+        module = GroupedExpertsModule(config=GroupedExpertsConfig(
+            num_experts=2, hidden_size=3, intermediate_size=4, num_layers=1,
+            routing_weight_mode="output", token_restore=moe_token_restore,
+        ))
+        restore = module.unpermute
         values = torch.randn(4, 3, generator=self.generator, requires_grad=True)
         weights = torch.randn(2, 2, generator=self.generator, requires_grad=True)
         positions = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
@@ -374,7 +376,8 @@ class TestGlmTraining(unittest.TestCase):
         Expectation: Per-frame attention and residual pre-mixing match the source.
         """
         source = hf.Glm5NextVisionAttention(self.config.vision_config)
-        vision = GlmVisionAttention(deepcopy(source))
+        vision = GlmVisionAttention(self.config.vision_config)
+        vision.load_state_dict(source.state_dict())
         hidden = torch.randn(13, 128, generator=self.generator, requires_grad=True)
         angle = torch.randn(13, 32, generator=self.generator).repeat(1, 2)
         boundaries = torch.tensor([0, 5, 13], dtype=torch.int32)
@@ -385,7 +388,8 @@ class TestGlmTraining(unittest.TestCase):
         with torch.no_grad():
             for parameter in connection.parameters():
                 parameter.normal_(std=0.05, generator=self.generator)
-        mhc = GlmMhc(module=deepcopy(connection))
+        mhc = GlmMhc(self.config.text_config)
+        mhc.load_state_dict(connection.state_dict())
         residual = torch.randn(1, 5, 4, 128, generator=self.generator)
         post, combine, collapse = connection(residual)
         fused_post, fused_combine, fused_collapse = mhc(residual)
@@ -393,3 +397,133 @@ class TestGlmTraining(unittest.TestCase):
         mhc.reset_parameters()
         torch.testing.assert_close(mhc.scale, torch.ones_like(mhc.scale))
         torch.testing.assert_close(mhc.base, torch.zeros_like(mhc.base))
+
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_recipe_constructs_final_components_without_replacement(self) -> None:
+        """The published recipe contains no structural replacements and its builder passes context.
+
+        Feature: Direct construction.
+        Description: Build from the published recipe and finalize model components.
+        Expectation: No replacement rules or structural mutation are required.
+        """
+        recipe_path = _CONFIG.parents[3] / "hyper_parallel/models/glm5_next/recipes/train_a5.yaml"
+        recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+        self.assertNotIn("plan_overrides", recipe)
+        with patch("hyper_parallel.models.glm5_next.build.HyperAutoModelForImageTextToText.from_config") as construct:
+            build_glm5_next(str(_CONFIG), indexer_loss_coeff=0.03, query_chunk_size=32)
+        self.assertIs(construct.call_args.kwargs["model_factory"], Glm5NextForConditionalGeneration)
+        config = construct.call_args.args[0]
+        self.assertEqual(config.text_config.hp_indexer_loss_coeff, 0.03)
+        with torch.device("meta"):
+            model = Glm5NextForConditionalGeneration(config)
+        identities = {name: id(module) for name, module in model.named_modules()}
+        model, _ = prepare_model_components(model, {"model_spec": get_model_adapter("glm5_next")})
+        self.assertEqual({name: id(module) for name, module in model.named_modules()}, identities)
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_ep_direct_construction_keeps_expert_math(self) -> None:
+        """EP selects the public expert family with the same weights and restore policy.
+
+        Feature: EP construction.
+        Description: Compare local and EP final module trees on meta.
+        Expectation: Expert math configuration and checkpoint shapes are identical.
+        """
+        config = self._small_config(vocab_size=32)
+        with torch.device("meta"):
+            local = Glm5NextForConditionalGeneration(config)
+            parallel = Glm5NextForConditionalGeneration(config, context={"ep_size": 2})
+        expert = parallel.model.language_model.layers[3].mlp.experts
+        self.assertIsInstance(expert, EPGroupedExperts)
+        self.assertIs(expert.config.token_restore, moe_token_restore)
+        self.assertEqual({name: value.shape for name, value in local.state_dict().items()},
+                         {name: value.shape for name, value in parallel.state_dict().items()})
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_meta_materialization_restores_initialization_and_rope(self) -> None:
+        """Direct components retain GLM initialization after empty allocation.
+
+        Feature: Meta materialization.
+        Description: Allocate empty storage and run the normal initialization lifecycle.
+        Expectation: mHC, expert variance and non-persistent RoPE state are restored.
+        """
+        config = self._small_config(vocab_size=32)
+        with torch.device("meta"):
+            model = Glm5NextForConditionalGeneration(config)
+        model.to_empty(device="cpu")
+        _initialize_model_weights(model)
+        rebuild_materialized_state(model, MaterializationContext("random_init", torch.device("cpu")))
+        for layer in model.model.language_model.layers[:-1]:
+            torch.testing.assert_close(layer.attn_hc.scale, torch.ones(3))
+            torch.testing.assert_close(layer.attn_hc.base, torch.zeros_like(layer.attn_hc.base))
+        rotary = model.model.visual.rotary_pos_emb
+        expected, _ = rotary.compute_axial_rope_parameters(config.vision_config)
+        torch.testing.assert_close(rotary.inv_freq, expected)
+        experts = model.model.language_model.layers[3].mlp.experts
+        expected_std = getattr(config.text_config, "initializer_range")
+        self.assertAlmostEqual(experts.down_proj.std().item(), expected_std, delta=0.002)
+        self.assertTrue(all(parameter.isfinite().all() for parameter in model.parameters()))
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_explicit_forward_output_options(self) -> None:
+        """Local forward retains tuple outputs and router-loss observations.
+
+        Feature: Training forward API.
+        Description: Exercise router outputs, tuple mode and rejected cache state.
+        Expectation: Output types and requested loss observations match the public API.
+        """
+        config = self._small_config(vocab_size=32)
+        model = Glm5NextForConditionalGeneration(config)
+        tokens = torch.arange(2, 13).unsqueeze(0)
+        output = model(tokens, labels=tokens, output_router_logits=True, use_cache=False)
+        self.assertIsNotNone(output.aux_loss)
+        self.assertTrue(output.router_logits)
+        tuple_output = model(tokens, use_cache=False, return_dict=False)
+        self.assertIsInstance(tuple_output, tuple)
+        config.return_dict = False
+        config.text_config.return_dict = False
+        self.assertIsInstance(model(tokens, labels=tokens, use_cache=False), tuple)
+        self.assertIsNotNone(model(tokens, labels=tokens, use_cache=False, return_dict=True).loss)
+        with self.assertRaisesRegex(ValueError, "use_cache=False"):
+            model(tokens, use_cache=True)
+
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_packed_image_training_reaches_vision_parameters(self) -> None:
+        """Packed metadata and explicit return_dict survive visual feature extraction.
+
+        Feature: Multimodal packed training.
+        Description: Backpropagate a packed image and text sample.
+        Expectation: Visual patch and merger parameters receive finite nonzero gradients.
+        """
+        config = self._small_config(vocab_size=64)
+        config.image_token_id = 63
+        model = Glm5NextForConditionalGeneration(config)
+        ids = torch.arange(2, 35).unsqueeze(0)
+        ids[0, 3] = config.image_token_id
+        vision = config.vision_config
+        patch_width = vision.in_channels * vision.temporal_patch_size * vision.patch_size ** 2
+        output = model(
+            input_ids=ids, labels=ids, pixel_values=torch.randn(4, patch_width, generator=self.generator),
+            image_grid_thw=torch.tensor([[1, 2, 2]]), packed_doc_bounds=torch.tensor([0, 20, 33]),
+            use_cache=False, return_dict=True,
+        )
+        sum(output.loss.values()).backward()
+        for parameter in (model.model.visual.patch_embed.proj.weight, model.model.visual.merger.proj.weight):
+            self.assertTrue(parameter.grad.isfinite().all())
+            self.assertGreater(parameter.grad.norm().item(), 0)

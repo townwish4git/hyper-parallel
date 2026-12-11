@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from hyper_parallel.components.functional.mhc_post import mhc_post
+from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.functional.sinkhorn import sinkhorn_knopps
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from ._utils import _validate_settings
@@ -34,7 +35,11 @@ class _UnweightedRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        """Preserve the source FP32 variance and input-dtype reciprocal scaling order."""
+        """Preserve the source FP32 variance and input-dtype reciprocal scaling order.
+
+        Args:
+            values: Values aligned along the token dimension.
+        """
         return values * torch.rsqrt(values.float().square().mean(-1, keepdim=True) + self.eps).to(values.dtype)
 
 
@@ -133,11 +138,36 @@ class PipelinedMhcModule(nn.Module):
         """
         return []
 
+    def collapse(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return collapsed input, expansion weights and residual mixing coefficients.
+
+        Use the fused pre operator only for its supported unweighted BF16 geometry.
+        Other inputs retain the coefficient module's portable mathematics.
+
+        Args:
+            hidden_streams: Residual streams with shape [batch, sequence, streams, hidden].
+        """
+        width = hidden_streams.shape[-1]
+        if (isinstance(self.input_norm, _UnweightedRMSNorm) and hidden_streams.device.type == "npu"
+                and width in (4096, 7168) and hidden_streams.dtype == torch.bfloat16):
+            collapsed, post, combine, _ = mhc_pre(
+                hidden_streams.flatten(2), self.fn, self.scale, self.base, self.hc_mult,
+                self.hc_sinkhorn_iters, self.input_norm.eps, self.hc_eps,
+            )
+            return collapsed, post, combine
+        pre, post, combine = PipelinedMhcModule.forward(self, hidden_streams)
+        collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
+        return collapsed, post, combine
+
     def forward(
         self,
         hidden_streams: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Produce the coefficients consumed by the following sublayer."""
+        """Produce the coefficients consumed by the following sublayer.
+
+        Args:
+            hidden_streams: Residual streams with shape [batch, sequence, streams, hidden].
+        """
         flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
         mix = F.linear(  # pylint: disable=not-callable
             flattened, self.fn.float()
@@ -224,7 +254,11 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
         protected.update(id(parameter.grad) for parameter in self.parameters() if parameter.grad is not None)
 
         def preserve(tensor: torch.Tensor) -> torch.Tensor:
-            """Keep protected coefficients in FP32 without a lower-precision round trip."""
+            """Keep protected coefficients in FP32 without a lower-precision round trip.
+
+            Args:
+                tensor: Tensor for the sublayer.
+            """
             converted = fn(tensor)
             if id(tensor) not in protected or converted.dtype == torch.float32:
                 return converted
@@ -235,7 +269,16 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
     def advance(self, previous_output: torch.Tensor, residual: torch.Tensor,
                 previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
                 previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """Evaluate the source shifted boundary with ordinary differentiable Torch operations."""
+        """Evaluate the source shifted boundary with ordinary differentiable tensor operations.
+
+        Args:
+            previous_output: Previous output for the sublayer.
+            residual: Residual hidden streams.
+            previous_pre_mix: Collapse coefficients for the next sublayer.
+            previous_post_mix: Expansion coefficients from the previous sublayer.
+            previous_residual_mix: Previous residual mix for the sublayer.
+            norm_weight: Normalization weight for the next sublayer.
+        """
         updated = pipelined_mhc_post(previous_output, residual, previous_post_mix, previous_residual_mix)
         pre, post, mixing = self(updated)
         collapsed = (previous_pre_mix.unsqueeze(-1) * updated.float()).sum(dim=2)

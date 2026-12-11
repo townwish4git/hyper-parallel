@@ -1,7 +1,9 @@
 model:
-  _target_: hyper_parallel.models.glm5_next.adapter.build.build_glm5_next
+  _target_: hyper_parallel.models.glm5_next.build.build_glm5_next
   config_path: examples/training_demo/glm5_next/config_a5.json
   mtp_weight: 0.1
+  indexer_loss_coeff: 0.01
+  query_chunk_size: 128
   trust_remote_code: false
 
 model_init_dtype: float32
@@ -50,83 +52,31 @@ ops:
   block_sparse_attention: native
   pooled_indexer_kl: native
 
-plan_overrides:
-  - match: "model.language_model.layers.*.self_attn"
-    replace:
-      kind: module
-      source_type: transformers.models.glm5_next.modeling_glm5_next.Glm5NextTextLinearAttention
-      implementation: hyper_parallel.models.glm5_next.adapter.context_parallel.replace_kda
-  - match: "model.language_model.layers.*.self_attn"
-    replace:
-      kind: module
-      source_type: transformers.models.glm5_next.modeling_glm5_next.Glm5NextTextAttention
-      implementation:
-        _target_: hyper_parallel.components.modules.KPoolSparseAttention
-        indexer_loss_coeff: 0.01
-        query_chunk_size: 128
-  - match: "model.language_model.packed_attention_inputs"
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.glm5_next.adapter.context_parallel.replace_packed_attention_inputs
-  - match: "model.prepare_training_inputs"
-    when: cp
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.glm5_next.adapter.context_parallel.replace_training_inputs
-  - match: "model.visual.patch_embed"
-    replace:
-      kind: module
-      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_vision_patch_embedding
-  - match: "model.visual.blocks.*.attn"
-    replace:
-      kind: module
-      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_vision
-  - match:
-      - "model.language_model.layers.*.attn_hc"
-      - "model.language_model.layers.*.ffn_hc"
-    replace:
-      kind: module
-      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_mhc
-  - match:
-      - "model.language_model.layers.[012].mlp"
-      - "model.language_model.layers.*.mlp.shared_experts"
-    replace:
-      kind: module
-      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_ffn
-  - match: "model.language_model.layers.*.mlp.experts"
-    replace:
-      kind: module
-      implementation: hyper_parallel.components.modules.GroupedExperts
-  - match: "model.language_model.layers.*.mlp.experts.unpermute"
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.glm5_next.adapter.replacements.replace_expert_token_restore
-
 dataset:
-  _target_: hyper_parallel.models.glm5_next.adapter.replay.build_replay_dataset
+  _target_: hyper_parallel.models.glm5_next.replay.build_replay_dataset
   data_path: /path/to/local/replay.safetensors
   training_mode: sft
   model_assets:
-    _target_: hyper_parallel.models.glm5_next.adapter.replay.build_replay_assets
+    _target_: hyper_parallel.models.glm5_next.replay.build_replay_assets
     pretrained_model_name_or_path: /path/to/local/GLM-5.3-Flash
   data_transform:
-    _target_: hyper_parallel.models.glm5_next.adapter.replay.Glm5NextReplayTransform
+    _target_: hyper_parallel.models.glm5_next.replay.Glm5NextReplayTransform
   data_config:
     max_seq_len: 2048
 
 dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   get_batch:
-    _target_: hyper_parallel.models.glm5_next.adapter.data.Glm5NextBatch
+    _target_: hyper_parallel.models.glm5_next.data.Glm5NextBatch
     runtime_input_adapter:
-      _target_: hyper_parallel.models.glm5_next.adapter.data.Glm5NextRuntimeInputs
+      _target_: hyper_parallel.models.glm5_next.data.Glm5NextRuntimeInputs
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   sampler_type: single
   use_background_prefetcher: false
 
 loss_fn:
-  _target_: hyper_parallel.models.glm5_next.adapter.loss.Glm5NextLoss
+  _target_: hyper_parallel.models.glm5_next.loss.Glm5NextLoss
 
 optimizer:
   _target_: hyper_parallel.components.optim.builders.AdamW

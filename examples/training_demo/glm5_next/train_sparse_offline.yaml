@@ -52,7 +52,7 @@ plan_overrides:
 - match: model.language_model.forward
   replace:
     kind: method
-    implementation: hyper_parallel.models.glm5_next.adapter.training.packed_text_forward
+    implementation: examples.training_demo.glm5_next.sparse_reference.packed_text_forward
   params: {}
 mixed_precision:
   enabled: false

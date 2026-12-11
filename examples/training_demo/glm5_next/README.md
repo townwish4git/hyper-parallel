@@ -7,23 +7,29 @@ The official tokenizer and processor are shared with the released model.
 [Crop configuration](config_a5.json) · [Z.ai release](https://huggingface.co/zai-org/GLM-5.3-Flash)
 
 Use Transformers 5.24.1 or a compatible release with native `glm5_next` support.
-For single-device inference, import `Glm5NextForConditionalGeneration` directly
-from `transformers`. The HyperParallel class of the same name in
-`hyper_parallel.models.glm5_next.modeling_glm5_next` adds the checkpoint's MTP
-layer to the Transformers decoder and vision tower. Its standard labeled call
-returns the Hugging Face output with MTP included in the training loss.
+For single-device cached inference, import `Glm5NextForConditionalGeneration`
+directly from `transformers`. The HyperParallel class in
+`hyper_parallel.models.glm5_next.modeling_glm5_next` directly constructs the
+complete training model, including MTP, packed KDA, KPool attention, grouped
+experts, optimized vision projections, mHC and clamped SwiGLU. Decoder, vision
+and media-fusion forwards are explicit in that file. Thin GLM wrappers live
+beside the model; the recurrent KDA, Ulysses and sparse-attention algorithms live in `components/`.
+The training implementation rejects KV-cache decoding.
 
-The recipe selects packed KDA and NoPE/KPool attention for the decoder and MTP.
-It defaults to the native packed convolution and KDA operators for compatibility
-with standard Ascend Python environments.
-For CP, it also selects the pre-fusion token gather. The same recipe selects
-GroupedExperts from HyperParallel components and the model's adapters for
-vision patch projection, vision attention, mHC pre-mixing and clamped SwiGLU.
-The patch projection applies the original Conv3d weights to the flattened
-patches to avoid a Conv3d backward failure on Ascend 910B3 with CANN 8.5.
-The recipe also selects native weighted token restoration for GroupedExperts
-to avoid non-finite gradients from fused token unpermutation on the same stack.
-Residual updates use the Transformers decoder's post-mixing.
+Use `hyper_parallel.models.glm5_next.build.build_glm5_next` for Trainer builds.
+It passes the job context into model construction before layout and FSDP binding.
+The same recipe supports single-device, CP, EP and FSDP training at TP1/PP1.
+`glm5_next_spec.py` declares registration, sharding ownership and FSDP execution
+units. There is no model-specific adapter directory or required replacement pass.
+
+The recipe configures topology, precision, loss options and operator backends.
+`model.indexer_loss_coeff` and `model.query_chunk_size` configure the GLM sparse-attention family directly.
+The native packed convolution, KDA and weighted token restoration remain the
+portable operator defaults. The visual patch projection retains Conv3d weight
+shapes while using linear computation to avoid the CANN convolution-backward
+issue. The module selection alone does not establish an accelerator speedup;
+performance must be measured on the selected hardware and operator backends.
+
 Supply a local processor directory with the tokenizer payload, and a JSONL file
 of `messages` records that end in an assistant reply. Image and video blocks
 may refer to local files. The preparation command resolves paths relative to
@@ -80,9 +86,10 @@ target alignment run for both dataset sources.
 - Main LM predicts the next token. The separate MTP layer uses the next
   position's media-fused embedding and predicts two tokens ahead through the
   same vocabulary projection. Label shifting never crosses document boundaries.
-- The recipe replaces NoPE in the text decoder and MTP with the public
-  `KPoolSparseAttention` family. Its `indexer_loss_coeff` defaults to `0.01`
-  in this recipe. Set it to zero to disable indexer distillation. The module
+- The model constructs NoPE in the text decoder and MTP using the model-owned
+  `GlmNoPEAttention` family. It reuses public KPool routing and latent KV
+  communication, but expands KV locally and preserves HF projection, softmax
+  and value-matmul order for BF16 gradient compatibility. `model.indexer_loss_coeff` defaults to `0.01`. Set it to zero to disable indexer distillation. The module
   distills the selected complete pools and injects the KL gradient during
   backward. The reported LM and MTP losses are the two cross-entropies.
 - The mixed decoder passes global `cu_seq_lens` to both attention types. KDA
@@ -92,9 +99,13 @@ target alignment run for both dataset sources.
 Trainer weights the LM and MTP loss by valid input tokens. With CP, the loss
 adapter sums the contributions before token weighting so the injected KL
 follows the full sample weight, even when a rank has only padding. The recipe
-selects native pooled indexer, block sparse attention and KL backends.
-The [indexed-only demo](train_sparse_offline.yaml) uses the HF inference
-architecture and its own Trainer configuration.
+selects native pooled indexer and KL backends. GLM NoPE uses query-chunked
+masked Torch attention; the shared absorbed block-sparse backend is not used.
+Expanding KV preserves HF rounding boundaries but increases local activation
+storage; no memory or throughput improvement is claimed for this correction.
+The [indexed-only reference demo](train_sparse_offline.yaml) retains the HF
+architecture and its own experimental Trainer configuration. Its compatibility
+wrapper lives in `sparse_reference.py`; the native training model does not use it.
 
 For pretrained-weight validation with the DCP loader, use a local copy of the
 [official BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16).

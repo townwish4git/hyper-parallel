@@ -34,6 +34,16 @@ def packed_text_forward(target_module: nn.Module, mesh: Any, tp_mesh: Any,
     The enclosing HF language model still owns logits and causal LM loss.
     Only indexed-attention text layers are accepted; recurrent document reset
     must be integrated before a mixed GDN/KDA model uses packed input.
+
+    Args:
+        target_module: HF text decoder containing indexed attention layers.
+        mesh: Full device mesh supplied by the replacement planner.
+        tp_mesh: Tensor parallel mesh, unused by this forward wrapper.
+        cp_mesh: Context parallel mesh, unused by this forward wrapper.
+        ep_mesh: Expert parallel mesh, unused by this forward wrapper.
+
+    Returns:
+        Forward rewrite request preserving packed attention metadata.
     """
     del mesh, tp_mesh, cp_mesh, ep_mesh
     layers = getattr(target_module, "layers", ())

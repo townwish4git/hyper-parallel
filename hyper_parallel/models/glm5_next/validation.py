@@ -25,15 +25,20 @@ import torch
 from torch import nn
 from transformers.models.glm5_next import modeling_glm5_next as hf
 
-from hyper_parallel.components.modules import KPoolSparseAttention
-from hyper_parallel.models.glm5_next.adapter.build import build_glm5_next, load_config
-from hyper_parallel.models.glm5_next.adapter.context_parallel import replace_kda
-from hyper_parallel.models.replacement import (
-    ModuleReplacementRequest, apply_module_replacements, compile_module_replacements,
+from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_sparse_attention import (
+    KPoolSparseAttentionModule,
 )
+from hyper_parallel.models.glm5_next.build import build_glm5_next, load_config
+from hyper_parallel.models.glm5_next.components.linear_attention import Glm5NextPackedKDA
+from hyper_parallel.models.glm5_next.modeling_glm5_next import Glm5NextTextMoE
 from hyper_parallel.models.validation_spec import (
-    CheckpointValidationSpec, DataValidationSpec, ModelValidationSpec, ModuleParityCase,
-    ParameterProbeSpec, StateInvariantSpec, TopologyConstraint,
+    CheckpointValidationSpec,
+    DataValidationSpec,
+    ModelValidationSpec,
+    ModuleParityCase,
+    ParameterProbeSpec,
+    StateInvariantSpec,
+    TopologyConstraint,
 )
 
 
@@ -77,15 +82,8 @@ def _config_path(context: Any) -> str:
 
 
 def _candidate(context: Any) -> nn.Module:
-    model = build_glm5_next(_config_path(context))
-    match = ("model.language_model.layers.*.self_attn",)
-    requests = (
-        ModuleReplacementRequest(match=match, target=replace_kda, module_type=hf.Glm5NextTextLinearAttention),
-        ModuleReplacementRequest(match=match, target=KPoolSparseAttention, module_type=hf.Glm5NextTextAttention),
-    )
-    model, _ = apply_module_replacements(model, compile_module_replacements(model, overrides=requests))
-    return model
-
+    # HF's inference attention has no training-only indexer distillation objective.
+    return build_glm5_next(_config_path(context), indexer_loss_coeff=0.0)
 
 def _reference_kda(context: Any) -> nn.Module:
     return _HfPackedKDA(load_config(_config_path(context)).text_config, 0)
@@ -128,9 +126,9 @@ def _train_structure(model: nn.Module, context: Any) -> dict[str, Any] | None:
     del context
     layers = model.model.language_model.layers
     inventory = {
-        "kda": sum(isinstance(layer.self_attn, hf.Glm5NextTextLinearAttention) for layer in layers),
-        "nope": sum(isinstance(layer.self_attn, hf.Glm5NextTextAttention) for layer in layers),
-        "moe": sum(isinstance(layer.mlp, hf.Glm5NextTextMoE) for layer in layers),
+        "kda": sum(isinstance(layer.self_attn, Glm5NextPackedKDA) for layer in layers),
+        "nope": sum(isinstance(layer.self_attn, KPoolSparseAttentionModule) for layer in layers),
+        "moe": sum(isinstance(layer.mlp, Glm5NextTextMoE) for layer in layers),
         "text_layers": len(layers),
         "vision_layers": len(model.model.visual.blocks),
     }
@@ -154,9 +152,11 @@ def get_validation_spec() -> ModelValidationSpec:
     return ModelValidationSpec(
         module_cases=(
             ModuleParityCase("packed_kda", layers + "0.self_attn", _candidate, _reference_kda,
-                             _kda_inputs, _copy_weights, required_parameter_patterns=("conv1d.weight",)),
+                             _kda_inputs, _copy_weights, required_parameter_patterns=("conv1d.weight",),
+                             required_dtypes=("float32", "bfloat16")),
             ModuleParityCase("absorbed_nope", layers + "3.self_attn", _candidate, _reference_nope,
-                             _nope_inputs, _copy_weights, required_parameter_patterns=("kv_b_proj.weight",)),
+                             _nope_inputs, _copy_weights, required_parameter_patterns=("kv_b_proj.weight",),
+                             required_dtypes=("float32", "bfloat16")),
         ),
         parameter_probes=tuple(ParameterProbeSpec(match) for match in probes),
         state_invariants=(StateInvariantSpec("released_crop_roles", _train_structure, phase="structure"),),

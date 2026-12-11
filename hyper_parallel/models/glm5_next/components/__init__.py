@@ -12,6 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""glm5_next adapter providers."""
-
-TRAINING_ARCHITECTURE = "Glm5NextTrainingForConditionalGeneration"
+"""GLM-specific attention algorithms."""

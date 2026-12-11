@@ -22,12 +22,13 @@ from typing import Any
 from transformers import Glm5NextConfig
 
 from hyper_parallel.models import HyperAutoModelForImageTextToText
-from hyper_parallel.models.glm5_next.adapter import TRAINING_ARCHITECTURE
+from hyper_parallel.models.glm5_next import TRAINING_ARCHITECTURE
 from hyper_parallel.models.glm5_next.modeling_glm5_next import Glm5NextForConditionalGeneration
 
 
 def load_config(
     config_path: str, *, mtp_weight: float = 0.1, ce_chunk_size: int = 256,
+    indexer_loss_coeff: float = 0.01, query_chunk_size: int = 128,
 ) -> Glm5NextConfig:
     """Read local config and configure model-owned training options.
 
@@ -35,6 +36,8 @@ def load_config(
         config_path: Path to a local GLM config file or its parent directory.
         mtp_weight: Contribution of the MTP objective.
         ce_chunk_size: Maximum number of token rows scored per vocabulary projection.
+        indexer_loss_coeff: KPool indexer distillation coefficient.
+        query_chunk_size: Maximum sparse attention query rows per chunk.
     """
     path = Path(config_path).expanduser()
     path = path / "config.json" if path.is_dir() else path
@@ -43,6 +46,8 @@ def load_config(
     config._attn_implementation = "eager"  # pylint: disable=protected-access
     config._experts_implementation = "eager"  # pylint: disable=protected-access
     config.text_config.use_cache = False
+    config.text_config.hp_indexer_loss_coeff = indexer_loss_coeff
+    config.text_config.hp_query_chunk_size = query_chunk_size
     config.hp_mtp_weight = mtp_weight
     config.hp_ce_chunk_size = ce_chunk_size
     return config
@@ -50,7 +55,8 @@ def load_config(
 
 def build_glm5_next(
     config_path: str | None = None, *, checkpoint_path: str | None = None,
-    mtp_weight: float = 0.1, ce_chunk_size: int = 256, trust_remote_code: bool = False,
+    mtp_weight: float = 0.1, ce_chunk_size: int = 256,
+    indexer_loss_coeff: float = 0.01, query_chunk_size: int = 128, trust_remote_code: bool = False,
     **kwargs: Any,
 ) -> Glm5NextForConditionalGeneration:
     """Create a scratch or pretrained GLM using the ordinary VLM Trainer path.
@@ -60,6 +66,8 @@ def build_glm5_next(
         checkpoint_path: Optional local checkpoint directory for pretrained training.
         mtp_weight: Weight of the MTP objective.
         ce_chunk_size: Maximum number of token rows scored per vocabulary projection.
+        indexer_loss_coeff: KPool indexer distillation coefficient.
+        query_chunk_size: Maximum sparse attention query rows per chunk.
         trust_remote_code: Must be false for the local Transformers implementation.
         **kwargs: HyperAutoModel build options.
     """
@@ -77,13 +85,16 @@ def build_glm5_next(
         if not (directory / "config.json").is_file():
             raise FileNotFoundError(f"GLM checkpoint config does not exist: {directory}")
         return HyperAutoModelForImageTextToText.from_pretrained(
-            str(directory), attn_implementation="eager",
+            str(directory), attn_implementation="eager", model_factory=Glm5NextForConditionalGeneration,
             local_files_only=True, config_overrides={
                 "architectures": [TRAINING_ARCHITECTURE], "hp_mtp_weight": mtp_weight,
                 "hp_ce_chunk_size": ce_chunk_size,
+                "hp_indexer_loss_coeff": indexer_loss_coeff,
+                "hp_query_chunk_size": query_chunk_size,
             }, **kwargs,
         )
-    config = load_config(config_path, mtp_weight=mtp_weight, ce_chunk_size=ce_chunk_size)
+    config = load_config(config_path, mtp_weight=mtp_weight, ce_chunk_size=ce_chunk_size,
+                         indexer_loss_coeff=indexer_loss_coeff, query_chunk_size=query_chunk_size)
     return HyperAutoModelForImageTextToText.from_config(
-        config, attn_implementation="eager", **kwargs,
+        config, attn_implementation="eager", model_factory=Glm5NextForConditionalGeneration, **kwargs,
     )

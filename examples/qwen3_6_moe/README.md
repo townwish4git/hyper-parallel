@@ -146,3 +146,109 @@ bash examples/qwen3_6_moe/launch_vlm_1node_8dies.sh \
   --dataset.model_assets.pretrained_model_name_or_path="$MODEL_DIR" \
   --dataset.data_path=/path/to/messages.jsonl
 ```
+
+## 6. 图文 MTP 联合训练
+
+GQA 和 MLA 共用 [`train_online_vlm_mtp.yaml`](../../hyper_parallel/models/qwen3_6_moe/recipes/train_online_vlm_mtp.yaml)。
+可以直接使用这份配置启动训练，也可以按以下差异修改第 5 节的
+[`train_online_vlm.yaml`](../../hyper_parallel/models/qwen3_6_moe/recipes/train_online_vlm.yaml)。
+
+### 6.1 模型
+
+保留 `build_qwen_vlm` 入口，设置 `use_mtp: true` 构建 MTP 层。省略该字段时默认关闭 MTP。
+
+```diff
+ model:
+   _target_: hyper_parallel.models.qwen3_5_moe.adapter.vlm.build_qwen_vlm
++  use_mtp: true
+   pretrained_model_name_or_path: /path/to/model
+```
+
+MTP 层沿用主干的全注意力结构，使用独立权重。
+
+### 6.2 数据与损失
+
+沿用原有的图文样本、`dataset` 和 `AutoProcessorTransform`，无需在数据中预生成 MTP 标签。
+在 `dataloader.get_batch` 下增加 `runtime_input_adapter`，让它在 CP 切分前按完整序列生成预测目标。
+
+```diff
+   get_batch:
+     _target_: hyper_parallel.models.qwen3_5_moe.vlm_cp.QwenVLMParallelBatch
+     sequence_alignment: 128
++    runtime_input_adapter:
++      _target_: hyper_parallel.models.qwen3_5_moe.adapter.mtp_data.QwenMTPRuntime
++      depth: 1
++      labels_are_shifted: false
+```
+
+- `depth: 1` 对应示例权重中的一层 MTP。在位置 `t`，主干预测 `t+1`，MTP 预测 `t+2`。
+  被屏蔽或越过序列末尾的目标用 `-100` 忽略。
+- `labels_are_shifted: false` 表示图文标签尚未移位。请显式设置为 `false`，
+  否则适配器默认按已移位标签处理，图文训练会在初始化时报错。
+
+在原有 `loss_fn` 下增加正数权重 `mtp_loss_weight`。主任务和 MTP 分别按有效目标数求平均，
+示例中的总损失为 `主损失 + 0.3 × MTP 辅助损失`。
+
+```diff
+ loss_fn:
+   _target_: hyper_parallel.components.losses.ChunkedCausalLMLoss
+   chunk_size: 1024
++  mtp_loss_weight: 0.3
+```
+
+### 6.3 并行与算子替换
+
+保持原有 `accelerator` 和 `fsdp_config` 不变。以下修改都在 `plan_overrides` 列表中，保留主干的所有规则。
+
+**所有使用 GroupedExperts 的场景（含纯 FSDP）**：扩展已有的专家替换规则，让 MTP 和主干使用相同的专家实现。
+这条规则不依赖 EP。纯 FSDP 无需额外替换 MTP 的 `forward`。
+
+```diff
+-  - match: "model.language_model.layers.*.mlp.experts"
++  - match: ["model.language_model.layers.*.mlp.experts", "mtp.layers.*.mlp.experts"]
+     replace:
+       kind: module
+       source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeExperts
+       exact_type: true
+       implementation:
+         _target_: hyper_parallel.components.modules.GroupedExperts
+```
+
+**启用 EP 或 CP 时**，在列表末尾追加以下两条条件规则。可以在同一份配置里保留两条规则，
+运行时按并行策略分别生效。
+
+- EP（`ep_size > 1`）替换 MTP 的 `mlp.forward`，让 MoE 按专家并行策略分发和计算 token。
+- CP（`cp_size > 1`）替换 MTP 的 `self_attn.forward`，使用 Ulysses 上下文并行。
+  MTP 只使用全注意力，无需为它添加主干的 `linear_attn` 规则。
+- FSDP + CP + EP 同时使用两条规则，示例中 `cp_size` 和 `ep_size` 均为 2。
+
+```diff
+   - match: "model.language_model.layers.*.self_attn.forward"
+     when: cp
+     replace:
+       kind: method
+       implementation: hyper_parallel.distributed.context_parallel.wrappers.sdpa_hf_ulysses_cp_wrapper
++  - match: "mtp.layers.*.mlp.forward"
++    when: ep
++    replace:
++      kind: method
++      implementation:
++        _target_: hyper_parallel.models.qwen3_5_moe.adapter.distributed.expert_parallel.qwen3_5_moe_ep_compute_fn
++        use_grouped_gemm: true
++  - match: "mtp.layers.*.self_attn.forward"
++    when: cp
++    replace:
++      kind: method
++      implementation: hyper_parallel.distributed.context_parallel.wrappers.sdpa_hf_ulysses_cp_wrapper
+```
+
+### 6.4 单机 8 卡启动
+
+```bash
+export MODEL_DIR=/path/to/model
+CONFIG_FILE=hyper_parallel/models/qwen3_6_moe/recipes/train_online_vlm_mtp.yaml \
+bash examples/qwen3_6_moe/launch_vlm_1node_8dies.sh \
+  --model.pretrained_model_name_or_path="$MODEL_DIR" \
+  --dataset.model_assets.pretrained_model_name_or_path="$MODEL_DIR" \
+  --dataset.data_path=/path/to/messages.jsonl
+```

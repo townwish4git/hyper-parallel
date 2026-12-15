@@ -45,7 +45,7 @@ class Qwen3_5MoeMTP(nn.Module):
     Full attention and experts use the same planner rules as backbone decoders.
     """
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, *, decoder_cls: type[nn.Module] = Qwen3_5MoeDecoderLayer) -> None:
         """Construct the configured number of independent full-attention decoder layers."""
         super().__init__()
         depth = getattr(config, "mtp_num_hidden_layers", None)
@@ -67,7 +67,7 @@ class Qwen3_5MoeMTP(nn.Module):
         self.pre_fc_norm_hidden = Qwen3_5MoeRMSNorm(hidden, eps=config.rms_norm_eps)
         self.fc = nn.Linear(2 * hidden, hidden, bias=False)
         layer_index = config.layer_types.index("full_attention")
-        self.layers = nn.ModuleList(Qwen3_5MoeDecoderLayer(self.config, layer_index) for _ in range(depth))
+        self.layers = nn.ModuleList(decoder_cls(self.config, layer_index) for _ in range(depth))
         self.norm = Qwen3_5MoeRMSNorm(hidden, eps=config.rms_norm_eps)
 
     def forward(

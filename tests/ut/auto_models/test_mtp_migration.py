@@ -29,10 +29,12 @@ from transformers import Qwen3_5MoeConfig, Qwen3_5MoeForCausalLM, Qwen3_5MoeText
 from hyper_parallel.components.losses import ChunkedCausalLMLoss, ModelOutputLoss
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
 from hyper_parallel.components.losses.mtp_objective import build_mtp_targets
+from hyper_parallel.data.batching import build_omni_collate_fn
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.qwen3_5_moe.adapter.mtp_data import QwenMTPRuntime
-from hyper_parallel.models.qwen3_5_moe.adapter.mtp_builder import build_qwen_mtp
-from hyper_parallel.models.qwen3_5_moe.adapter.vlm import install_qwen_vlm_cp_forward
+from hyper_parallel.models import HyperAutoModelForImageTextToText
+from hyper_parallel.models.qwen3_5_moe.adapter.mtp_builder import HyperAutoMTPForImageTextToText, build_qwen_mtp
+from hyper_parallel.models.qwen3_5_moe.adapter.vlm import build_qwen_vlm, install_qwen_vlm_cp_forward
 from hyper_parallel.models.qwen3_5_moe.modeling_mtp import (
     Qwen3_5MoeMTP,
     QwenMTPForCausalLM,
@@ -41,6 +43,7 @@ from hyper_parallel.models.qwen3_5_moe.modeling_mtp import (
 from hyper_parallel.models.qwen3_5_moe.vlm_cp import QwenVLMParallelBatch
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
+from tests.ut.auto_models.models.qwen3_6_mla.fixtures import Qwen3_6MLAForConditionalGeneration, SmokeMLAConfig
 from tests.common.mark_utils import arg_mark
 
 
@@ -118,20 +121,117 @@ class TestMTPMigration(unittest.TestCase):
                 self.assertFalse(any("visual" in name for name in model.state_dict()))
 
     @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
-    def test_vlm_runtime_preserves_vision_gradients(self) -> None:
-        """Feature: VLM MTP. Description: Train one real image through native vision.
-        Expectation: Both backbone/vision and future-token parameters receive gradients.
+    def test_vlm_mtp_rejects_shifted_labels(self) -> None:
+        """Feature: VLM MTP label alignment.
+        Description: Construct the batch adapter with the text default or explicit pre-shifting.
+        Expectation: Both configurations fail before reading data and identify the required setting.
         """
+        mesh = SimpleNamespace(tp_size=1, cp_size=1, sequence_parallel=False)
+        for options in ({}, {"labels_are_shifted": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "labels_are_shifted.*false"):
+                QwenVLMParallelBatch(
+                    mesh_context=mesh, device=torch.device("cpu"), runtime_input_adapter=QwenMTPRuntime(**options),
+                )
+
+    @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
+    def test_vlm_padding_matches_across_cp_degrees(self) -> None:
+        """Feature: VLM padding before CP sharding.
+        Description: Collate an odd-length image sample at CP degrees one and two.
+        Expectation: Both batches match and padded multimodal types are -1.
+        """
+        sample = {"input_ids": torch.arange(5), "labels": torch.arange(5),
+                  "attention_mask": torch.ones(5), "mm_token_type_ids": torch.tensor([0, 1, 1, 0, 0])}
+        mesh = SimpleNamespace(tp_size=1, pp_size=1, cp_size=1, dp_size=1, dp_rank=0, tp_rank=0,
+                               sequence_parallel=False, loss_parallel=False)
+        # Only the collator's first alignment depends on CP. The final alignment is always 128.
+        batcher = QwenVLMParallelBatch(mesh_context=mesh, device=torch.device("cpu"))
+        batches = []
+        for cp_size in (1, 2):
+            collate = build_omni_collate_fn(SimpleNamespace(tp_size=1, cp_size=cp_size))
+            batches.append(batcher._pad(collate([sample])))
+        torch.testing.assert_close(batches[0], batches[1], rtol=0, atol=0)
+        self.assertTrue(batches[0]["mm_token_type_ids"][:, 5:].eq(-1).all())
+
+    @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
+    def test_mla_mtp_uses_checkpoint_decoder(self) -> None:
+        """Feature: MLA decoder reuse for MTP.
+        Description: Build a trusted custom VLM and backpropagate the joint loss.
+        Expectation: Both attention modules have independent weights and nonzero KV projection gradients.
+        """
+        config = self._vision_config(SmokeMLAConfig)
+        config.architectures = ["Qwen3_6MLAForConditionalGeneration"]
+        remote = Qwen3_6MLAForConditionalGeneration(config)
+        build = HyperAutoMTPForImageTextToText._from_config_parent_class
+        with self.assertRaisesRegex(ValueError, "trusted"):
+            build(config)
+        with patch.object(HyperAutoModelForImageTextToText, "_from_config_parent_class", return_value=remote):
+            model = build(config, trust_remote_code=True)
+            with self.assertRaisesRegex(ValueError, "replace"):
+                build(config, trust_remote_code=True)
+        self._check_vision_gradients(model)
+        index = config.text_config.layer_types.index("full_attention")
+        decoder = model.model.language_model.layers[index]
+        self.assertIs(type(model.mtp.layers[0]), type(decoder))
+        backbone = decoder.self_attn
+        draft = model.mtp.layers[0].self_attn
+        self.assertIs(type(draft), type(backbone))
+        self.assertIsNot(backbone, draft)
+        self.assertEqual(
+            {name: param.shape for name, param in backbone.named_parameters()},
+            {name: param.shape for name, param in draft.named_parameters()},
+        )
+        for name, param in draft.named_parameters():
+            self.assertNotEqual(param.data_ptr(), backbone.get_parameter(name).data_ptr())
+        for attention in (backbone, draft):
+            for projection in (attention.kv_a_proj, attention.kv_b_proj):
+                self.assertGreater(float(projection.weight.grad.abs().sum()), 0)
+
+    @staticmethod
+    def _vision_config(config_cls):
         text = make_model(1).config.to_dict()
         text["vocab_size"] = 128
-        config = Qwen3_5MoeConfig.from_dict({
+        config = config_cls.from_dict({
             "text_config": text, "image_token_id": 99, "video_token_id": 98, "vision_start_token_id": 97,
             "vision_config": {"hidden_size": 16, "intermediate_size": 32, "num_heads": 4, "depth": 2,
                               "out_hidden_size": 16, "patch_size": 2, "spatial_merge_size": 2,
                               "temporal_patch_size": 2, "num_position_embeddings": 16},
         })
         config._attn_implementation = "sdpa"
-        model = QwenMTPForConditionalGeneration(config)
+        return config
+
+    @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
+    def test_vlm_mtp_is_opt_in(self) -> None:
+        """Feature: Qwen VLM builder.
+        Description: Build the same tiny model with all switch settings.
+        Expectation: Only explicit opt-in constructs a one-layer MTP module.
+        """
+        module = "hyper_parallel.models._transformers.auto_model"
+        with tempfile.TemporaryDirectory() as directory:
+            self._vision_config(Qwen3_5MoeConfig).save_pretrained(directory)
+            for options in ({}, {"use_mtp": False}, {"use_mtp": True}):
+                with self.subTest(options=options), patch(
+                    f"{module}.instantiate_infrastructure", return_value=(None, None),
+                ), patch(f"{module}.apply_model_infrastructure", side_effect=lambda model, **kwargs: model):
+                    model = build_qwen_vlm(directory, load_base_model=False, local_files_only=True, **options)
+                    self.assertTrue(hasattr(model.model, "visual"))
+                    if options.get("use_mtp"):
+                        self.assertIsInstance(model, QwenMTPForConditionalGeneration)
+                        self.assertEqual(model.mtp.depth, 1)
+                    else:
+                        self.assertFalse(hasattr(model, "mtp"))
+
+    @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
+    def test_vlm_runtime_preserves_vision_gradients(self) -> None:
+        """Feature: Joint VLM and MTP training.
+        Description: Train one image through native vision, the language backbone and MTP.
+        Expectation: The joint loss propagates gradients to the vision encoder.
+        """
+        config = self._vision_config(Qwen3_5MoeConfig)
+        model = HyperAutoMTPForImageTextToText._from_config_parent_class(config, trust_remote_code=True)
+        self.assertIsInstance(model, QwenMTPForConditionalGeneration)
+        self._check_vision_gradients(model)
+
+    def _check_vision_gradients(self, model):
         install_qwen_vlm_cp_forward(model, cp_enabled=False)
         ids = torch.arange(1, 21).unsqueeze(0)
         ids[:, 3:7] = 99

@@ -25,6 +25,8 @@ from torch.nn import functional  # pylint: disable=forbidden-backend-import
 
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter, RuntimeInputContext
+from hyper_parallel.data.constants import OMNI_CP_PAD_VALUES
+from hyper_parallel.models.qwen3_5_moe.adapter.mtp_data import QwenMTPRuntime
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,11 @@ class QwenVLMParallelBatch(OmniParallelBatch, RuntimeInputAdapter):
     def __init__(self, *, mesh_context: Any, device: Any, sequence_alignment: int = 128,
                  runtime_input_adapter: Any = None, **kwargs: Any) -> None:
         """Use the same global tail alignment for the baseline and CP comparisons."""
+        if isinstance(runtime_input_adapter, QwenMTPRuntime) and runtime_input_adapter.labels_are_shifted:
+            raise ValueError(
+                "Qwen VLM MTP requires unshifted labels. "
+                "Set dataloader.get_batch.runtime_input_adapter.labels_are_shifted to false."
+            )
         if mesh_context.tp_size != 1 or mesh_context.sequence_parallel:
             raise NotImplementedError("Qwen VLM P2P CP currently requires TP=1 and SP=false")
         if isinstance(sequence_alignment, bool) or not isinstance(sequence_alignment, int) or sequence_alignment <= 0:
@@ -89,7 +96,8 @@ class QwenVLMParallelBatch(OmniParallelBatch, RuntimeInputAdapter):
         pad = (-ids.shape[1]) % self.sequence_alignment
         for field, value in tuple(batch.items()):
             if torch.is_tensor(value) and value.shape == ids.shape and field not in ("pixel_values", "image_grid_thw"):
-                batch[field] = functional.pad(value, (0, pad), value=-100 if field == "labels" else 0)
+                # Keep padding identical whether OmniCollator already aligned the sample for CP or not.
+                batch[field] = functional.pad(value, (0, pad), value=OMNI_CP_PAD_VALUES.get(field, 0))
         batch["loss_mask"] = batch["labels"].ne(-100)
         return batch
 

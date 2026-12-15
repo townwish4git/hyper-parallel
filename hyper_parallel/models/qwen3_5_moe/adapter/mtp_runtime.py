@@ -97,7 +97,24 @@ def mtp_forward(
     input_ids: torch.Tensor | None = None, inputs_embeds: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None, **kwargs: Any,
 ) -> ChunkedCausalLMOutput:
-    """Run backbone once and score each future depth on this rank's owned interval."""
+    """Run the backbone once and score each future depth on this rank's interval.
+
+    Args:
+        model: Qwen model with an MTP module and a shared language head.
+        chunk_loss_targets: Aligned local targets for the main loss.
+        mtp_targets: Local future targets indexed by depth, batch and sequence.
+        chunk_loss_mask: Optional mask for main targets.
+        chunk_loss_chunk_size: Cross-entropy chunk size, or zero for full logits.
+        chunk_loss_ignore_index: Ignored label value, which must be -100.
+        mtp_attention_mask: Optional global attention mask for MTP.
+        input_ids: Tokens to embed when inputs_embeds is absent.
+        inputs_embeds: Optional precomputed embeddings including visual features.
+        position_ids: Local token or multimodal positions.
+        **kwargs: Additional backbone inputs.
+
+    Returns:
+        Main and MTP loss sums and their valid token counts.
+    """
     if kwargs.get("past_key_values") is not None or kwargs.get("use_cache") or kwargs.get("output_router_logits"):
         raise ValueError("MTP training does not support KV cache or router auxiliary loss")
     if kwargs.pop("logits_to_keep", 0) != 0 or chunk_loss_ignore_index != -100:
@@ -152,7 +169,7 @@ def mtp_forward(
     elif rotary_positions.shape[0] == 4:
         rotary_positions = rotary_positions[1:]
     text_positions = position_ids if position_ids.ndim == 2 else position_ids[0]
-    decoder = model.model.language_model if model.config.model_type == "qwen3_5_moe" else model.model
+    decoder = getattr(model.model, "language_model", model.model)
     rotary = decoder.rotary_emb(hidden, rotary_positions)
     causal_mask = create_causal_mask(
         config=model.mtp.config, inputs_embeds=embeds,

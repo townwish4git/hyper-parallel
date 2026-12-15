@@ -16,13 +16,19 @@
 
 from typing import Any
 
+import torch
+from transformers import AutoModelForImageTextToText
+
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models import (
     HyperAutoModelForCausalLM,
     HyperAutoModelForImageTextToText,
 )
+from hyper_parallel.models.qwen3_5_moe.adapter.model_setup import prepare_remote_model_setup
 from hyper_parallel.models.qwen3_5_moe.adapter.mtp_runtime import mtp_distributed_setup
+from hyper_parallel.models.qwen3_5_moe.adapter.vlm_forward import install_qwen_vlm_cp_forward
 from hyper_parallel.models.qwen3_5_moe.modeling_mtp import (
+    Qwen3_5MoeMTP,
     QwenMTPForCausalLM,
     QwenMTPForConditionalGeneration,
 )
@@ -50,9 +56,27 @@ class HyperAutoMTPForImageTextToText(HyperAutoModelForImageTextToText):
 
     @classmethod
     def _from_config_parent_class(cls, config: Any, **kwargs: Any) -> Any:
-        """Retain the native visual architecture rather than guessing remote-code structure."""
+        """Build the native VLM or reuse the trusted MLA full-attention decoder class."""
+        if config.model_type == "qwen36_moe_mla_vl":
+            if not kwargs.get("trust_remote_code") or "Qwen3_6MLAForConditionalGeneration" not in (
+                    config.architectures or ()):
+                raise ValueError("MLA MTP requires a trusted Qwen3_6MLAForConditionalGeneration checkpoint")
+            model = super()._from_config_parent_class(config, **kwargs)
+            decoder = model.model.language_model
+            text = config.text_config
+            index = text.layer_types.index("full_attention")
+            if hasattr(model, "mtp"):
+                raise ValueError("Cannot replace a checkpoint-defined MTP module")
+            reference = model.get_input_embeddings().weight
+            with torch.device(reference.device):
+                model.mtp = Qwen3_5MoeMTP(text, decoder_cls=type(decoder.layers[index])).to(dtype=reference.dtype)
+            model.mtp.apply(decoder._init_weights)
+            model._hp_mtp_enabled = True
+            model._hp_mtp_cp_group = None
+            return model
         if config.model_type != "qwen3_5_moe" or getattr(config, "auto_map", None):
             raise NotImplementedError("Qwen MTP VLM construction does not cover remote/custom architectures")
+        kwargs.pop("trust_remote_code", None)
         return QwenMTPForConditionalGeneration._from_config(config, **kwargs)
 
 
@@ -81,6 +105,10 @@ def build_qwen_mtp(pretrained_model_name_or_path: str, *, distributed_setup: Any
     if compile_enabled:
         raise NotImplementedError("MTP graph compilation is not qualified; use compile.enabled=false")
     kwargs["force_hf"] = True
+    if multimodal:
+        prepare_remote_model_setup(
+            pretrained_model_name_or_path, setup, kwargs, auto_model_class=AutoModelForImageTextToText,
+        )
     auto = HyperAutoMTPForImageTextToText if multimodal else HyperAutoMTPForCausalLM
     model = auto.from_pretrained(
         pretrained_model_name_or_path, distributed_setup=mtp_distributed_setup(setup), **kwargs,
@@ -89,8 +117,5 @@ def build_qwen_mtp(pretrained_model_name_or_path: str, *, distributed_setup: Any
         raise NotImplementedError("MTP requires unquantized config-first model construction")
     model._hp_mtp_cp_group = mesh.cp_mesh.get_group() if mesh.cp_size > 1 else None
     if multimodal:
-        from hyper_parallel.models.qwen3_5_moe.adapter.vlm import (  # pylint: disable=import-outside-toplevel
-            install_qwen_vlm_cp_forward,
-        )
         install_qwen_vlm_cp_forward(model, cp_enabled=mesh.cp_size > 1)
     return model

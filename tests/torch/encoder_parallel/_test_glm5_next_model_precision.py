@@ -183,9 +183,8 @@ def _build_model(config: Glm5NextConfig) -> nn.Module:
     """Build the HyperParallel wrapper and swap in its own inner decoder."""
     torch.manual_seed(_INIT_SEED)
     wrapper = Glm5NextForConditionalGeneration.from_config(config)
-    # The stock wrapper builds the upstream inner model. Inject the model-owned
-    # subclass so ``Glm5NextModel.forward`` - the Encoder-CP entry point - runs.
-    wrapper.model = Glm5NextModel._from_config(config)
+    # Rebuild the FP32 decoder in the original seed order for replay compatibility.
+    wrapper.model = Glm5NextModel(config)
     if getattr(config, "tie_word_embeddings", False):
         # The wrapper tied the head to the discarded embedding; re-tie it to the
         # live decoder, otherwise the LM head trains against an orphan tensor.

@@ -635,10 +635,12 @@ generator = torch.Generator().manual_seed(42)
 tensors = {}
 for i, row in enumerate(json.load(open(sys.argv[1]))[:20]):
     features = load_file(row["features"])
+    pixels = features["pixel_values"].reshape(2, 1600, 1176)
+    grids = features["image_grid_thw"].reshape(2, 1, 3)
     for j in range(2):
         n = 2 * i + j
-        tensors[f"{n}/pixel_values"] = features["pixel_values"].reshape(2, 1600, 1176)[j].clone()
-        tensors[f"{n}/image_grid_thw"] = features["image_grid_thw"].reshape(2, 1, 3)[j].clone()
+        tensors[f"{n}/pixel_values"] = pixels[j].clone()
+        tensors[f"{n}/image_grid_thw"] = grids[j].clone()
         tensors[f"{n}/target"] = torch.randn(400, 512, generator=generator)
         tensors[f"{n}/source_index"] = torch.tensor([n])
 save_file(tensors, os.environ["HYPER_PARALLEL_PRECISION_DATA"],

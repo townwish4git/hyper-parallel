@@ -27,6 +27,10 @@ import torch
 import torch.distributed as dist
 import torch_npu  # noqa: F401  pylint: disable=unused-import
 
+from torch import nn
+from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
+from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionAttention
+
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
@@ -39,29 +43,25 @@ from hyper_parallel.models.replacement import (
     apply_module_replacements,
     compile_module_replacements,
 )
-from transformers.models.glm5_next.configuration_glm5_next import Glm5NextVisionConfig
-from transformers.models.glm5_next.modeling_glm5_next import Glm5NextVisionAttention
-from torch import nn
-from tests.common.evidence import emit_line
-
 from hyper_parallel.models.glm5_next.glm5_next_spec import MODEL_SPEC
 from hyper_parallel.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel, _merge_vision_rows
+from tests.common.evidence import emit_line
 
-_VISION = dict(
-    depth=2,
-    hidden_size=32,
-    intermediate_size=64,
-    num_heads=4,
-    in_channels=3,
-    patch_size=2,
-    temporal_patch_size=1,
-    spatial_merge_size=2,
-    out_hidden_size=16,
-    projection_intermediate_size=32,
-    attention_bias=True,
-    rms_norm_eps=1e-5,
-    rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
-)
+_VISION = {
+    "depth": 2,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_heads": 4,
+    "in_channels": 3,
+    "patch_size": 2,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 2,
+    "out_hidden_size": 16,
+    "projection_intermediate_size": 32,
+    "attention_bias": True,
+    "rms_norm_eps": 1e-5,
+    "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+}
 
 _RTOL = 1e-3
 _ATOL = 1e-4
@@ -174,7 +174,7 @@ def _native_features_by_id(native, config, batch, *, with_grad=False):
         with torch.no_grad():
             output = native.model.visual(batch["pixel_values"], batch["image_grid_thw"])
     features = list(torch.split(output.pooler_output, sizes))
-    return {item_id: feature for item_id, feature in enumerate(features)}
+    return dict(enumerate(features))
 
 
 def _assert_close(candidate, reference, *, rtol, atol, label, case, rank, item,
@@ -204,7 +204,7 @@ def _assert_close(candidate, reference, *, rtol, atol, label, case, rank, item,
         detected = True
     emit_line(f"[negative-control] case={case} perturb=1e-6 detected={detected}")
     assert detected, "comparator failed to detect a 1e-6 perturbation"
-    torch.testing.assert_close(candidate, reference, rtol=rtol, atol=atol)
+    torch.testing.assert_close(candidate, reference, rtol=rtol, atol=atol, msg=lambda msg: f"{label}: {msg}")
 
 
 def test_glm5_next_cp2_packed():
@@ -279,7 +279,7 @@ def test_glm5_next_cp2_parity():
         union.update(entries)
     assert union == {0, 1}, f"features did not cover both images: {union}"
     assert {frozenset(entries) for entries in received} == {
-        frozenset(expected_by_rank[r]) for r in expected_by_rank}, (
+        frozenset(entries) for entries in expected_by_rank.values()}, (
         f"T3.1 route mismatch: received={received}")
     emit_line(f"[route] case=T3.1 rank={rank} received={sorted(by_id)} "
           f"destinations={ {k: sorted(v) for k, v in plan.destinations.items()} } "
@@ -359,7 +359,7 @@ def test_glm5_next_empty_bucket():
                      label="empty bucket feature", case="T3.3", rank=rank, item=0,
                      baseline="pooler_output", sequence_length=sequence_length)
     else:
-        assert records == [], f"empty bucket rank must not receive records: {records}"
+        assert not records, f"empty bucket rank must not receive records: {records}"
         emit_line(f"[evidence] case=T3.3 rank={rank} item=none sequence_length={sequence_length} "
               f"records={len(records)} anchor_finite={bool(torch.isfinite(anchor).all())} "
               f"visual_grads_missing=0 baseline=empty bucket")
@@ -420,7 +420,7 @@ def test_glm5_next_cp3_padding():
                      label="cp3 pad", case="T3.2-variant", rank=rank, item=0,
                      sequence_length=sequence_length)
     else:
-        assert records == []
+        assert not records
 
     loss = anchor
     if records:

@@ -142,8 +142,12 @@ class TestGlmFlash(unittest.TestCase):
         ids[:, 3:7] = 99
         vision = self.config.vision_config
         width = vision.in_channels * vision.temporal_patch_size * vision.patch_size ** 2
-        source = dict(input_ids=ids, labels=ids.masked_fill(ids == 99, -100),
-                      image_grid_thw=torch.tensor([[1, 4, 4]]), pixel_values=torch.randn(16, width))
+        source = {
+            "input_ids": ids,
+            "labels": ids.masked_fill(ids == 99, -100),
+            "image_grid_thw": torch.tensor([[1, 4, 4]]),
+            "pixel_values": torch.randn(16, width),
+        }
         native, _ = batcher(iter([source]))
         reference = model(**native)
         reference.loss.backward()

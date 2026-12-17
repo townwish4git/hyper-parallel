@@ -319,6 +319,13 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
                 raise ValueError("GLM Omni CP requires token-weighted local loss")
             kwargs["num_items_in_batch"] = kwargs["shift_labels"].ne(-100).sum().clamp_min(1)
 
+    def _validate_local_mtp(self, plan: EncoderParallelPlan | None) -> None:
+        """Require globally prepared MTP targets when the sequence is split."""
+        if plan is not None and plan.active and plan.decoder_layout.sequence_parallel:
+            raise ValueError("GLM SP vision training with MTP requires Glm5NextOmniBatch(mtp=True)")
+        if getattr(self.model.language_model.layers[-1].self_attn, "cp_context", None) is not None:
+            raise ValueError("GLM MTP under CP requires globally aligned Glm5NextBatch inputs")
+
     @wraps(HFGlm5NextForConditionalGeneration.forward)
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Preserve the HF call and add one auxiliary loss only during labeled training."""
@@ -345,11 +352,7 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
         language = self.model.language_model
         shifted = kwargs.get("shift_labels")
         if all(value is None for value in (targets, next_ids, counts)):
-            plan = kwargs.get("encoder_parallel_plan")
-            if plan is not None and plan.active and plan.decoder_layout.sequence_parallel:
-                raise ValueError("GLM SP vision training with MTP requires Glm5NextOmniBatch(mtp=True)")
-            if getattr(language.layers[-1].self_attn, "cp_context", None) is not None:
-                raise ValueError("GLM MTP under CP requires globally aligned Glm5NextBatch inputs")
+            self._validate_local_mtp(kwargs.get("encoder_parallel_plan"))
             source, offset = (labels, 2) if shifted is None else (shifted, 1)
             targets = F.pad(source, (0, offset), value=-100)[:, offset:]
             next_embedding = F.pad(states["embeddings"][:, 1:], (0, 0, 0, 1))

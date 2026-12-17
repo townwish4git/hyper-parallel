@@ -64,21 +64,21 @@ from hyper_parallel.models.replacement import (
 from tests.common.evidence import emit_line
 
 # Small config: patch=2, temporal=1, merge=2, heads=4 -> head_dim=8.
-_VISION = dict(
-    depth=2,
-    hidden_size=32,
-    intermediate_size=64,
-    num_heads=4,
-    in_channels=3,
-    patch_size=2,
-    temporal_patch_size=1,
-    spatial_merge_size=2,
-    out_hidden_size=16,
-    projection_intermediate_size=32,
-    attention_bias=True,
-    rms_norm_eps=1e-5,
-    rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
-)
+_VISION = {
+    "depth": 2,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_heads": 4,
+    "in_channels": 3,
+    "patch_size": 2,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 2,
+    "out_hidden_size": 16,
+    "projection_intermediate_size": 32,
+    "attention_bias": True,
+    "rms_norm_eps": 1e-5,
+    "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+}
 
 # NPU numerics thresholds (task book chapter 7): fused attention vs SDPA.
 _NUMPY_RTOL = 1e-3
@@ -552,8 +552,8 @@ class TestGlmOmniIntegration(Glm5NextEncoderParallelBase):
         # ``BoundArguments.args`` re-emits keyword inputs positionally, so recover names.
         hf_signature = signature(HFGlm5NextModel.forward)
 
-        def recorder(_self, *args, **kwargs):
-            seen.update(hf_signature.bind(_self, *args, **kwargs).arguments)
+        def recorder(instance, *args, **kwargs):
+            seen.update(hf_signature.bind(instance, *args, **kwargs).arguments)
             return "hf-forward-result"
 
         with mock.patch.object(HFGlm5NextModel, "forward", recorder):

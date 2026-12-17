@@ -44,21 +44,21 @@ from hyper_parallel.models.glm5_next.components.encoder_parallel import (
 from hyper_parallel.models.glm5_next.modeling_glm5_next import Glm5NextVisionModel
 
 # Small config: patch=2, temporal=1, merge=2, heads=4 -> head_dim=8.
-_VISION = dict(
-    depth=1,
-    hidden_size=32,
-    intermediate_size=64,
-    num_heads=4,
-    in_channels=3,
-    patch_size=2,
-    temporal_patch_size=1,
-    spatial_merge_size=2,
-    out_hidden_size=16,
-    projection_intermediate_size=32,
-    attention_bias=True,
-    rms_norm_eps=1e-5,
-    rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
-)
+_VISION = {
+    "depth": 1,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_heads": 4,
+    "in_channels": 3,
+    "patch_size": 2,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 2,
+    "out_hidden_size": 16,
+    "projection_intermediate_size": 32,
+    "attention_bias": True,
+    "rms_norm_eps": 1e-5,
+    "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+}
 
 _ROWS_PER_IMAGE = 8
 # The reference falls back to the op-select vision attention and the candidate

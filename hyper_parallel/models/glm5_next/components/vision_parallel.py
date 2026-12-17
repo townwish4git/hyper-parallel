@@ -88,7 +88,7 @@ def _image_coordinates(starts: torch.Tensor, count: int, batch_size: int) -> lis
     if batch_size == 1 and starts.numel() == count:
         coordinates = [(0, start) for start in starts.reshape(-1).tolist()]
     elif starts.shape == (count, 2):
-        coordinates = [(row, start) for row, start in starts.tolist()]
+        coordinates = [tuple(pair) for pair in starts.tolist()]
     else:
         raise ValueError(
             "image_token_starts must hold one entry per image; "

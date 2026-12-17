@@ -28,6 +28,8 @@ from hyper_parallel.data.constants import IGNORE_INDEX, OMNI_CP_TOKEN_FIELDS
 from hyper_parallel.data.omni import OmniDataTransform
 from hyper_parallel.data.parallel import CPBatchSharder, TPBatchBroadcaster
 
+from .image_metadata import defer_source_batch_error, derive_image_token_starts
+
 
 def _with_mtp(batch: dict[str, Any], targets: torch.Tensor) -> dict[str, Any]:
     """Build second-token targets and replicated counts before sharding."""
@@ -117,33 +119,60 @@ class Glm5NextFeatureTransform(OmniDataTransform):
 class Glm5NextOmniBatch(OmniParallelBatch):
     """Align causal targets and image feature ownership on the complete Omni row."""
 
-    def __init__(self, *, image_token_id: int, mtp: bool = False, **kwargs: Any) -> None:
+    def __init__(self, *, image_token_id: int, mtp: bool = False,
+                 spatial_merge_size: int = 2, **kwargs: Any) -> None:
         """Keep image patches and counts replicated while partitioning token fields."""
         super().__init__(**kwargs)
         if not isinstance(image_token_id, int) or isinstance(image_token_id, bool) or image_token_id < 0:
             raise ValueError("Expected a nonnegative image_token_id")
         self.image_token_id = image_token_id
         self.mtp = mtp
+        self._image_config = {"image_token_id": image_token_id, "spatial_merge_size": spatial_merge_size}
         fields = OMNI_CP_TOKEN_FIELDS | {"mtp_input_ids", "mtp_labels", "kl_query_mask"}
         self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=fields)
+
+    def _prepare_encoder_source(self, batch: dict[str, Any]) -> None:
+        """Derive row coordinates before CP slicing and defer failures to the transport agreement."""
+        ids = batch["input_ids"]
+        try:
+            _normalize_padding(batch, self.parallel_context.cp_world_size)
+            if "shift_labels" in batch:
+                raise ValueError("GLM Omni expects unshifted labels")
+            if "image_feature_indices" in batch:
+                raise ValueError("Encoder Parallel cannot consume native image_feature_indices")
+            starts = derive_image_token_starts(batch, self._image_config)
+            if starts is not None:
+                batch["image_token_starts"] = starts
+        except (ValueError, TypeError, KeyError) as exc:
+            defer_source_batch_error(batch, str(exc))
+            # The sharder validates boundaries before transport. Use a safe span
+            # only for rejected batches so peers can reach the same collective.
+            if "cu_seq_lens" in batch:
+                batch["cu_seq_lens"] = ids.new_tensor([0, ids.numel()], dtype=torch.int32)
+        if "position_ids" not in batch:
+            ids = batch["input_ids"]
+            batch["position_ids"] = torch.arange(ids.size(1), device=ids.device).expand_as(ids).contiguous()
 
     # The base helper is static. Binding self keeps its one-batch call signature and supplies the CP rank.
     # pylint: disable-next=arguments-differ
     def _normalize_source_batch(self, source_batch: Mapping[str, Any]) -> dict[str, Any]:
         batch = super()._normalize_source_batch(source_batch)
         context = self.parallel_context
-        _normalize_padding(batch, context.cp_world_size)
-        if "shift_labels" in batch:
-            raise ValueError("GLM Omni expects unshifted labels")
+        if self.batch_transport is not None:
+            self._prepare_encoder_source(batch)
+        else:
+            _normalize_padding(batch, context.cp_world_size)
+            if "shift_labels" in batch:
+                raise ValueError("GLM Omni expects unshifted labels")
         ids = batch["input_ids"]
         supervised = batch["labels"].masked_fill(~batch["loss_mask"].bool(), IGNORE_INDEX)
         targets = F.pad(supervised[:, 1:], (0, 1), value=IGNORE_INDEX)
         batch.update(shift_labels=targets, loss_mask=targets.ne(IGNORE_INDEX))
         if context.cp_world_size == 1:
             return _with_mtp(batch, targets) if self.mtp else batch
-        if "pixel_values_videos" in batch:
+        if self.batch_transport is None and "pixel_values_videos" in batch:
             raise ValueError("GLM Omni CP supports images only")
-        if "pixel_values" in batch:
+        if self.batch_transport is None and "pixel_values" in batch:
             # Number features in HF's row-major scatter order, even for split images.
             mask = ids.eq(self.image_token_id)
             indices = mask.long().flatten().cumsum(0).view_as(ids).masked_fill(~mask, 0)

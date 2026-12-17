@@ -1,0 +1,189 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""GLM text and image targets, aligned before CP partitions the sequence."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+import torch
+from safetensors.torch import load_file
+from torch.nn import functional as F
+
+from hyper_parallel.data.batching import OmniParallelBatch, TextParallelBatch
+from hyper_parallel.data.constants import IGNORE_INDEX, OMNI_CP_TOKEN_FIELDS
+from hyper_parallel.data.omni import OmniDataTransform
+from hyper_parallel.data.parallel import CPBatchSharder, TPBatchBroadcaster
+
+
+def _with_mtp(batch: dict[str, Any], targets: torch.Tensor) -> dict[str, Any]:
+    """Build second-token targets and replicated counts before sharding."""
+    future = F.pad(targets[:, 1:], (0, 1), value=IGNORE_INDEX)
+    counts = torch.stack((targets.ne(IGNORE_INDEX).sum(), future.ne(IGNORE_INDEX).sum()))
+    return dict(batch, shift_labels=targets, mtp_input_ids=F.pad(batch["input_ids"][:, 1:], (0, 1)),
+                mtp_labels=future, mtp_counts=counts)
+
+
+class _MTPBroadcaster(TPBatchBroadcaster):
+    """Preserve the future token across CP cuts when only one TP rank reads a row."""
+
+    def broadcast(self, cp_local_batch: Mapping[str, Any] | None, cu_seq_lens: Any = None,
+                  *, broadcast_all_fields: bool = False) -> dict[str, Any]:
+        """Broadcast the CP slice including its global target counts.
+
+        Args:
+            cp_local_batch: Token fields already sliced along CP.
+            cu_seq_lens: Global document offsets.
+            broadcast_all_fields: The combined layout always requires every MTP field.
+        """
+        del broadcast_all_fields
+        if cp_local_batch is not None:
+            cp_local_batch = dict(cp_local_batch, cu_seq_lens=cu_seq_lens)
+        return super().broadcast(cp_local_batch, broadcast_all_fields=True)
+
+
+class Glm5NextBatch(TextParallelBatch):
+    """Extend the standard indexed text pipeline with global next-token targets."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Keep target counts replicated while slicing all token-aligned fields."""
+        super().__init__(*args, **kwargs)
+        if not self.labels_are_shifted:
+            raise ValueError("GLM MTP requires pre-shifted indexed labels")
+        fields = frozenset(("input_ids", "labels", "position_ids", "shift_labels", "loss_mask",
+                            "token_valid_mask", "mtp_input_ids", "mtp_labels"))
+        self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=fields)
+        if self.parallel_context.tp_world_size > 1 and self.parallel_context.cp_world_size > 1:
+            self.tp_broadcaster = _MTPBroadcaster(self.parallel_context, self.device)
+
+    def _read_source_batch(self, data_iterator: Any) -> dict[str, torch.Tensor] | None:
+        batch = super()._read_source_batch(data_iterator)
+        if batch is None:
+            return None
+        targets = batch.get("shift_labels", batch["labels"])
+        if "loss_mask" in batch:
+            targets = targets.masked_fill(~batch["loss_mask"].bool(), IGNORE_INDEX)
+        if self.parallel_context.tp_world_size > 1 and self.parallel_context.cp_world_size == 1:
+            # Text TP broadcasts shift_labels but not model-specific fields. With CP1
+            # every rank can derive the second shift from the same complete row.
+            return dict(batch, shift_labels=targets)
+        return _with_mtp(batch, targets)
+
+    def _build_runtime_inputs(self, parallel_batch: Mapping[str, Any]) -> dict[str, Any]:
+        inputs = super()._build_runtime_inputs(parallel_batch)
+        if self.parallel_context.tp_world_size > 1 and self.parallel_context.cp_world_size == 1:
+            parallel_batch = _with_mtp(parallel_batch, parallel_batch["shift_labels"])
+        for name in ("mtp_input_ids", "mtp_labels", "mtp_counts"):
+            inputs[name] = parallel_batch[name]
+        return inputs
+
+
+class Glm5NextFeatureTransform(OmniDataTransform):
+    """Read preprocessed continuous image-caption rows with unshifted labels."""
+
+    def is_valid_sample(self, sample: Mapping[str, Any]) -> bool:
+        """Accept manifest records that point to local tensor files.
+
+        Args:
+            sample: Candidate entry from the dataset manifest.
+        """
+        return isinstance(sample.get("features"), str)
+
+    def encode_sample(self, sample: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """Keep the original image patches and supervision without re-tokenization.
+
+        Args:
+            sample: Manifest entry with a path to the preprocessed row.
+        """
+        row = load_file(sample["features"])
+        if row["input_ids"].numel() > self.max_seq_len:
+            raise ValueError("GLM feature row exceeds max_seq_len")
+        return row
+
+
+class Glm5NextOmniBatch(OmniParallelBatch):
+    """Align causal targets and image feature ownership on the complete Omni row."""
+
+    def __init__(self, *, image_token_id: int, mtp: bool = False, **kwargs: Any) -> None:
+        """Keep image patches and counts replicated while partitioning token fields."""
+        super().__init__(**kwargs)
+        if not isinstance(image_token_id, int) or isinstance(image_token_id, bool) or image_token_id < 0:
+            raise ValueError("Expected a nonnegative image_token_id")
+        self.image_token_id = image_token_id
+        self.mtp = mtp
+        fields = OMNI_CP_TOKEN_FIELDS | {"mtp_input_ids", "mtp_labels", "kl_query_mask"}
+        self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=fields)
+
+    # The base helper is static. Binding self keeps its one-batch call signature and supplies the CP rank.
+    # pylint: disable-next=arguments-differ
+    def _normalize_source_batch(self, source_batch: Mapping[str, Any]) -> dict[str, Any]:
+        batch = super()._normalize_source_batch(source_batch)
+        context = self.parallel_context
+        _normalize_padding(batch, context.cp_world_size)
+        if "shift_labels" in batch:
+            raise ValueError("GLM Omni expects unshifted labels")
+        ids = batch["input_ids"]
+        supervised = batch["labels"].masked_fill(~batch["loss_mask"].bool(), IGNORE_INDEX)
+        targets = F.pad(supervised[:, 1:], (0, 1), value=IGNORE_INDEX)
+        batch.update(shift_labels=targets, loss_mask=targets.ne(IGNORE_INDEX))
+        if context.cp_world_size == 1:
+            return _with_mtp(batch, targets) if self.mtp else batch
+        if "pixel_values_videos" in batch:
+            raise ValueError("GLM Omni CP supports images only")
+        if "pixel_values" in batch:
+            # Number features in HF's row-major scatter order, even for split images.
+            mask = ids.eq(self.image_token_id)
+            indices = mask.long().flatten().cumsum(0).view_as(ids).masked_fill(~mask, 0)
+            local = indices.chunk(context.cp_world_size, dim=1)[context.cp_rank]
+            batch["image_feature_indices"] = local[local > 0] - 1
+        # A prompt-only shard has no LM labels. Sum CE there instead of taking an empty mean.
+        counts = targets.ne(IGNORE_INDEX).reshape(ids.size(0), context.cp_world_size, -1).sum((0, 2))
+        if (counts == 0).any():
+            batch["empty_lm_shard"] = True
+        return _with_mtp(batch, targets) if self.mtp else batch
+
+
+def _normalize_padding(batch: dict[str, Any], cp_size: int) -> None:
+    """Allow one continuous row per example and isolate the collator's right padding."""
+    ids = batch["input_ids"]
+    mask = batch.get("attention_mask")
+    ends = batch.get("cu_seq_lens")
+    if ends is not None:
+        # The collator emits an extra segment for a padded suffix, never a second document.
+        boundaries = set(ends.tolist())
+        allowed = set(range(0, ids.numel() + 1, ids.size(1)))
+        if mask is not None:
+            allowed.update(i * ids.size(1) + n for i, n in enumerate(mask.sum(1).tolist()))
+        if boundaries != allowed or ends.numel() != len(allowed) or (ends[1:] <= ends[:-1]).any():
+            raise ValueError(f"Invalid GLM row boundaries or packed documents; boundaries={ends[:16].tolist()}")
+    if mask is None or bool(mask.all()):
+        return
+    if mask.shape != ids.shape or not mask[:, 0].all() or (mask[:, 1:] > mask[:, :-1]).any():
+        raise ValueError("GLM Omni requires right padding")
+    if cp_size == 1:
+        if ids.size(0) != 1:
+            raise ValueError("Trim padded GLM rows with micro_batch_size=1")
+        length = int(mask.sum())
+        for name in OMNI_CP_TOKEN_FIELDS.intersection(batch):
+            batch[name] = batch[name][:, :length]
+        batch.pop("cu_seq_lens", None)
+        return
+    # KDA and causal KPool cannot propagate a suffix into the real prefix. Mask its
+    # targets and exclude its queries from both the trunk and MTP indexer objectives.
+    batch.pop("attention_mask")
+    batch["loss_mask"] = batch["loss_mask"].bool() & mask.bool()
+    batch["kl_query_mask"] = mask.bool()
+    batch["kl_valid_count"] = mask.sum()

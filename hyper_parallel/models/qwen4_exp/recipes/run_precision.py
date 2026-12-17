@@ -35,8 +35,8 @@ from hyper_parallel.core.fully_shard.state_dict_utils import (
 )
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.models.qwen4_exp.adapter.checkpoint import convert_gdn_state
-from hyper_parallel.models.qwen4_exp.adapter.vlm import build_model
+from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
 from hyper_parallel.trainer.config.parallelism import (
     normalize_distributed_setup_overrides,
 )

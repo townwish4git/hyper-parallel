@@ -19,7 +19,7 @@ from importlib.resources import files
 from types import SimpleNamespace
 
 from hyper_parallel.models.module_build import resolve_effective_model_spec
-from hyper_parallel.models.qwen4_exp.adapter.registration import MODEL_SPEC
+from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.models.registry import family_dir_for_model_type, get_model_adapter
 from hyper_parallel.tools.model_integration.manifest import load_manifest
 

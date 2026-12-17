@@ -14,6 +14,8 @@
 # ============================================================================
 """Parallel Qwen4 Exp training with Transformers-compatible public interfaces."""
 
+from __future__ import annotations
+
 from typing import Any
 
 import torch
@@ -36,10 +38,11 @@ from transformers.utils.output_capturing import capture_outputs
 
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 
-from .decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
-from .mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
-from .sequence import gather_optional_outputs, local_slice, sequence_context
-from .vision import Qwen4ExpVisionPatchProjection
+from .components.checkpoint import Qwen4ExpCheckpointMixin
+from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
+from .components.mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
+from .components.sequence import gather_optional_outputs, local_slice, sequence_context
+from .components.vision import Qwen4ExpVisionPatchEmbed
 
 
 class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
@@ -47,15 +50,23 @@ class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
 
     def __init__(self, config: hf.Qwen4ExpVisionConfig, *args: Any, **kwargs: Any) -> None:
         """Keep the original five-dimensional weights, initialization and parameter names."""
-        super().__init__(config, *args, **kwargs)
-        source = self.patch_embed.proj
-        with torch.device("meta"):
-            projection = Qwen4ExpVisionPatchProjection(source.in_channels, source.out_channels, source.kernel_size)
-        projection.weight, projection.bias = source.weight, source.bias
-        self.patch_embed.proj = projection
+        Qwen4ExpPreTrainedModel.__init__(self, config, *args, **kwargs)  # pylint: disable=non-parent-init-called
+        self.spatial_merge_size = config.spatial_merge_size
+        self.patch_size = config.patch_size
+        self.spatial_merge_unit = self.spatial_merge_size ** 2
+        self.patch_embed = Qwen4ExpVisionPatchEmbed(config)
+        self.pos_embed = nn.Embedding(config.num_position_embeddings, config.hidden_size)
+        self.num_grid_per_side = int(config.num_position_embeddings ** 0.5)
+        self.interpolation_align_corners = True
+        self.interpolation_mode = "bilinear"
+        self.rotary_pos_emb = hf.Qwen4ExpVisionRotaryEmbedding(config)
+        self.blocks = nn.ModuleList(hf.Qwen4ExpVisionBlock(config) for _ in range(config.depth))
+        self.merger = hf.Qwen4ExpVisionPatchMerger(config)
+        self.gradient_checkpointing = False
+        self.post_init()
 
 
-class Qwen4ExpTextModel(DecoderInitialization, hf.Qwen4ExpTextModel):
+class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4ExpTextModel):
     """Partition the decoder after global position, mask and media preparation."""
 
     def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
@@ -141,7 +152,7 @@ class Qwen4ExpTextModel(DecoderInitialization, hf.Qwen4ExpTextModel):
         return MoeModelOutputWithPast(last_hidden_state=hidden)
 
 
-class Qwen4ExpForCausalLM(hf.Qwen4ExpForCausalLM):
+class Qwen4ExpForCausalLM(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCausalLM):
     """Use the parallel text decoder with the HF causal LM head and loss."""
 
     def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
@@ -156,7 +167,7 @@ class Qwen4ExpForCausalLM(hf.Qwen4ExpForCausalLM):
         self.post_init()
 
 
-class Qwen4ExpModel(hf.Qwen4ExpModel):
+class Qwen4ExpModel(Qwen4ExpCheckpointMixin, hf.Qwen4ExpModel):
     """Use HF image/video insertion and multimodal RoPE with the parallel decoder."""
 
     def __init__(self, config: hf.Qwen4ExpConfig, *, context: dict | None = None) -> None:
@@ -168,7 +179,7 @@ class Qwen4ExpModel(hf.Qwen4ExpModel):
         self.post_init()
 
 
-class Qwen4ExpForConditionalGeneration(hf.Qwen4ExpForConditionalGeneration):
+class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForConditionalGeneration):
     """HF conditional generation with an optional training-only draft loss."""
 
     def __init__(self, config: hf.Qwen4ExpConfig, *, context: dict | None = None) -> None:
@@ -185,9 +196,17 @@ class Qwen4ExpForConditionalGeneration(hf.Qwen4ExpForConditionalGeneration):
         self.post_init()
 
     @classmethod
-    def from_config(cls, config: hf.Qwen4ExpConfig, **kwargs: Any) -> "Qwen4ExpForConditionalGeneration":
-        """Construct via the registered HyperAutoModel path."""
-        return cls._from_config(config, **kwargs)
+    def from_config(
+        cls, config: hf.Qwen4ExpConfig, *, context: dict | None = None, **kwargs: Any,
+    ) -> Qwen4ExpForConditionalGeneration:
+        """Construct via the registered HyperAutoModel path.
+
+        Args:
+            config: Multimodal configuration.
+            context: Job topology passed to all parallel components at construction.
+            **kwargs: Extra arguments forwarded to Transformers.
+        """
+        return cls._from_config(config, context=context, **kwargs)
 
     @can_return_tuple
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

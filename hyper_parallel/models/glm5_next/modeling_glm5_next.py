@@ -109,9 +109,13 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
         config.use_cache = False
         config.linear_attention_backend = getattr(config, "linear_attention_backend", "eager")
         config.kpool_layout = getattr(config, "kpool_layout", "expanded")
+        kda_cp = getattr(config, "kda_cp", None) or {}
+        if kda_cp and "ulysses_degree" not in kda_cp:
+            kda_cp = {"ulysses_degree": 1, **kda_cp}
         for layer in self.layers:
             if layer.block_type == "linear_attention":
-                layer.self_attn = GlmKimiDeltaAttention(module=layer.self_attn, backend=config.linear_attention_backend)
+                layer.self_attn = GlmKimiDeltaAttention(
+                    module=layer.self_attn, backend=config.linear_attention_backend, **kda_cp)
             else:
                 layer.self_attn = build_kpool_attention(layer.self_attn)
         backend = getattr(config, "mhc_backend", "eager")

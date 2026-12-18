@@ -34,7 +34,7 @@ hyper_parallel/models/glm5_next/
 
 | 模块 | 训练实现 |
 | --- | --- |
-| [KDA](components/linear_attention.py) | TP 按头切分投影和门控，CP 使用 Ulysses |
+| [KDA](components/linear_attention.py) | TP 按头切分投影和门控，CP 支持 Ulysses、State CP 和两者混合 |
 | [KPool](components/kpool_attention.py) | TP 汇总各头的教师分布，CP 分片查询并收集 KV |
 | [mHC](components/mhc.py) | 支持 Ascend 融合算子 |
 | [MoE](components/moe.py) | 内置 GroupedExperts，FP32 选路后将权重转为专家输入的 dtype |
@@ -77,6 +77,30 @@ torchrun --standalone --nproc-per-node=4 scripts/train_lm.py hyper_parallel/mode
 ```
 
 默认启用 FSDP4、CP2、EP2 和全层重算。序列长度 2304，全局批量 4，每卡微批量 1。
+
+### KDA 上下文并行
+
+默认使用 Pure Ulysses。要在 CP2 下使用 State CP，在配方现有的 `model.config.text_config` 下添加以下配置。
+
+```yaml
+kda_cp:
+  ulysses_degree: 1
+  state_cp_method: p2p
+```
+
+| `ulysses_degree` | CP4 下的执行方式 |
+| --- | --- |
+| `null` 或省略整个 `kda_cp` | Pure Ulysses，交换后卷积 |
+| 1 | State CP4 |
+| 2 | Ulysses 2 × State CP2 |
+
+仅指定 `state_cp_method` 时，`ulysses_degree` 默认为 1。显式设为 CP 大小时，先卷积再执行 Ulysses。
+State CP 需要 `linear_attention_backend: ascendc` 或 `triton`。Ulysses 并行度须整除 CP。
+`state_cp_method` 可选 `p2p`、`allgather`、`alltoallv`、`recursive_doubling`、`grouped_allgather_p2p`。
+`alltoallv` 仅对打包序列按文档依赖选择通信对象，普通稠密输入仍使用 AllGather。
+分组模式通过 `allgather_group_size` 指定组大小，须整除 State CP 并行度。
+Ascend C 的 P2P 可设置 `p2p_head_chunks`。重算时可设置 `reuse_cp_state_on_recompute: true`。
+这些选项只作用于 KDA，KPool 和视觉编码器的通信方式保持不变。
 
 ### 图文训练
 
@@ -655,7 +679,7 @@ python "$suite/_precision_500_compare.py" --root "$HYPER_PARALLEL_PRECISION_DIR"
 
 ## 6. 限制与后续计划
 
-- PP 固定为 1。TP 训练关闭词表损失并行。词表和 KPool 头数须能被 TP 整除，KDA 头数须能被 TP × CP 整除。
+- PP 固定为 1。TP 训练关闭词表损失并行。词表和 KPool 头数须能被 TP 整除，KDA 头数须能被 TP × Ulysses 并行度整除。
 - 图文配方支持微批量 1、CP1 或 CP2。
 - 500 步结果仅覆盖裁剪模型。全尺寸训练、融合注意力长测、重算和断点续训仍待验证。
 - 早期 MVBench 长测曾超限，当前版本尚未复验。

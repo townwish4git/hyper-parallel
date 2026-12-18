@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""GLM parameter layout for local and Ulysses KDA."""
+"""GLM parameter layout for local, Ulysses and state-parallel KDA."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -36,6 +37,7 @@ from hyper_parallel.components.modules.attention.kimi_delta_attention.kimi_delta
 from hyper_parallel.components.modules.attention.kimi_delta_attention.kimi_delta_attention_family import (
     validate_kda_family,
 )
+from hyper_parallel.components.modules.attention.linear_attention_utils.cp_convolution import exchange_convolution_halo
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import adopt_source_parameters
 from hyper_parallel.components.modules.attention.linear_attention_utils.parallel_layout import (
     linear_attention_sharding, validate_linear_attention_layout,
@@ -180,13 +182,37 @@ class GlmKimiDeltaAttentionModule(_GlmKDASource, KimiDeltaAttentionModule):
 
 
 class CPGlmKimiDeltaAttentionModule(_GlmKDASource, CPKimiDeltaAttentionModule):
-    """Reuse KDA pure Ulysses; slice the GLM combined convolution by Q/K/V bank."""
+    """Keep GLM's combined convolution while reusing KDA CP scheduling."""
 
     def __init__(self, *, module: nn.Module, backend: str = "eager", module_fqn: str = "",
-                 context: Any = None, ulysses_degree: None = None) -> None:
-        """Keep pure Ulysses explicit when the planner constructs this member directly."""
-        super().__init__(module=module, backend=backend, module_fqn=module_fqn,
-                         context=context, ulysses_degree=ulysses_degree)
+                 context: Any = None, ulysses_degree: int | None = None, state_cp_method: str = "p2p",
+                 allgather_group_size: int = 1, p2p_head_chunks: int = 1,
+                 reuse_cp_state_on_recompute: bool = False) -> None:
+        """Keep post-exchange Ulysses as the GLM default."""
+        super().__init__(module=module, backend=backend, module_fqn=module_fqn, context=context,
+                         ulysses_degree=ulysses_degree, state_cp_method=state_cp_method,
+                         allgather_group_size=allgather_group_size, p2p_head_chunks=p2p_head_chunks,
+                         reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
+
+    def _convolve_with_halo(self, projected: tuple, info: Any) -> tuple:
+        """Exchange Q/K/V tails together before Ulysses and state propagation."""
+        conv = self.conv1d
+        width = (conv.kernel_size[0] - 1) * conv.dilation[0]
+        if not width or self.cp_size == 1:
+            return self.convolve_inputs(projected, info)
+        halo = exchange_convolution_halo(projected, width, self.cp_context.mesh, self.cp_rank, self.cp_size)
+        inputs = torch.cat(projected, dim=-1)
+        weight = self._local_channels(conv.weight)
+        bias = None if conv.bias is None else self._local_channels(conv.bias)
+        if info is not None:
+            mixed = packed_causal_conv1d(inputs, conv, info, halo, weight=weight, bias=bias, backend=self.conv_backend)
+        elif self.conv_backend == "eager":
+            extended = torch.cat((halo, inputs), dim=1)
+            mixed = self._convolve_channels(extended, None, weight, bias)[:, width:]
+        else:
+            mixed = fused_causal_conv1d(inputs, weight, bias, halo=halo, backend=self.conv_backend,
+                                        dilation=conv.dilation[0])
+        return mixed.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
 
     def bind_parallel(self, binding: Any) -> None:
         """Resolve the TP interval before Ulysses partitions its heads.
@@ -237,19 +263,23 @@ def _validate_glm_kda_family(*, config: Any, module: nn.Module | None, context: 
     """Limit this source adapter to the validated model topology."""
     if module is None or not hasattr(module, "forget_gate"):
         raise ValueError("GLM KDA replacement requires the original GLM linear-attention module")
-    if member.arguments.get("ulysses_degree") is not None:
-        raise ValueError("GLM KDA currently supports pure Ulysses only")
+    # Defer only packet sizing until the planner promotes the local HF layer to a CP mesh.
+    if member.axis_sizes["cp"] == 1 and member.arguments.get("p2p_head_chunks", 1) != 1:
+        member = replace(member, arguments={**member.arguments, "p2p_head_chunks": 1})
     validate_kda_family(config=config, module=module, context=context, member=member)
 
 
 @module_replacement
 def GlmKimiDeltaAttention(  # pylint: disable=invalid-name
     *, module: nn.Module, module_fqn: str = "", context: Any = None, mesh: Any = None, backend: str = "eager",
-    ulysses_degree: None = None,
+    ulysses_degree: int | None = None, state_cp_method: str = "p2p", allgather_group_size: int = 1,
+    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
 ) -> nn.Module:
     """Select a GLM source adapter; reuse the common KDA family layout and CP hooks."""
     return build_family(GlmKimiDeltaAttention, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, backend=backend, ulysses_degree=ulysses_degree)
+                        context=context, mesh=mesh, backend=backend, ulysses_degree=ulysses_degree,
+                        state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
+                        p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
 
 
 register_module_family(ModuleFamily(

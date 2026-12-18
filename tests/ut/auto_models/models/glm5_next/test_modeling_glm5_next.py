@@ -566,6 +566,73 @@ class TestGlmFlash(unittest.TestCase):
             for value, bank in zip(actual[:3], expected.chunk(3, -1)):
                 torch.testing.assert_close(value, bank.chunk(4, -1)[index])
 
+    def test_kda_cp_protocols(self) -> None:
+        """Promote an HF-built local layer to each state protocol on a logical CP mesh."""
+        setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=4, ep_size=1, tp_size=1),
+                                module_replacement_requests=())
+        for method in ("p2p", "allgather", "alltoallv", "recursive_doubling", "grouped_allgather_p2p"):
+            with self.subTest(method=method):
+                options = {"ulysses_degree": 2 if method == "allgather" else 1, "state_cp_method": method,
+                           "allgather_group_size": 2 if method == "grouped_allgather_p2p" else 1,
+                           "p2p_head_chunks": 2 if method == "p2p" else 1, "reuse_cp_state_on_recompute": True}
+                self.config.text_config.kda_cp = options
+                self.config.text_config.linear_attention_backend = "ascendc"
+                context = build_module_context(setup, config=self.config, model_spec=MODEL_SPEC)
+                model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+                weight = model.model.language_model.layers[0].self_attn.conv1d.weight
+                model, _ = prepare_model_components(model, context)
+                layer = model.model.language_model.layers[0].self_attn
+                self.assertIsInstance(layer, CPGlmKimiDeltaAttentionModule)
+                self.assertIs(layer.conv1d.weight, weight)
+                self.assertFalse(layer.convolve_after_exchange)
+                for key, value in options.items():
+                    self.assertEqual(getattr(layer, key), value)
+
+    def test_kda_cp_validation(self) -> None:
+        """Check backend and layout constraints at promotion, once the CP degree is known."""
+        setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=4, ep_size=1, tp_size=1),
+                                module_replacement_requests=())
+        for backend, options, error, message in (
+            ("eager", {"state_cp_method": "p2p"}, NotImplementedError, "state CP requires"),
+            ("ascendc", {"ulysses_degree": 3}, ValueError, "positive divisor"),
+            ("ascendc", {"ulysses_degree": 1, "state_cp_method": "invalid"}, ValueError, "state_cp_method"),
+        ):
+            with self.subTest(options=options):
+                self.config.text_config.kda_cp = options
+                self.config.text_config.linear_attention_backend = backend
+                context = build_module_context(setup, config=self.config, model_spec=MODEL_SPEC)
+                with self.assertRaisesRegex(error, message):
+                    model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+                    prepare_model_components(model, context)
+
+    def test_kda_halo_convolution(self) -> None:
+        """Compare TP-local QKV and gradients with full convolution across a CP boundary and document reset."""
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+        layer = CPGlmKimiDeltaAttentionModule(module=model.model.language_model.layers[0].self_attn,
+                                              ulysses_degree=1)
+        layer.cp_size, layer.cp_rank = 2, 1
+        layer.cp_context = SimpleNamespace(mesh=None)
+        layer.key_dim = layer.value_dim = layer.key_dim // 2
+        weight = layer.conv1d.weight
+        width = weight.size(-1) - 1
+        inputs = torch.randn(1, 16, weight.size(0), requires_grad=True)
+        for offsets in (None, (0, 10, 16)):
+            full = None if offsets is None else PackedSequenceInfo(offsets, 0, 16)
+            local = None if offsets is None else PackedSequenceInfo(offsets, 8, 16)
+            expected = layer._convolve_channels(inputs, full, weight, layer.conv1d.bias)[:, 8:]
+            for rank in range(2):
+                layer._tp_rank = rank
+                banks = [bank.chunk(2, -1)[rank] for bank in inputs.chunk(3, -1)]
+                history = torch.cat([bank[:, 8-width:8] for bank in banks], dim=-1)
+                with patch("hyper_parallel.components.modules.attention.linear_attention_utils.cp_convolution."
+                           "_exchange_previous_rank_halo", return_value=history):
+                    actual = torch.cat(layer._convolve_with_halo(tuple(bank[:, 8:] for bank in banks), local), dim=-1)
+                reference = torch.cat([bank.chunk(2, -1)[rank] for bank in expected.chunk(3, -1)], dim=-1)
+                torch.testing.assert_close(actual, reference)
+                seed = torch.randn_like(reference)
+                torch.testing.assert_close(torch.autograd.grad(actual, (inputs, weight), seed),
+                                           torch.autograd.grad(reference, (inputs, weight), seed, retain_graph=True))
+
     def test_expanded_cp_selection(self) -> None:
         """Feature: GLM reference attention with CP.
         Description: Prepare the expanded trunk and MTP against a logical CP mesh.
@@ -577,6 +644,7 @@ class TestGlmFlash(unittest.TestCase):
         context = build_module_context(setup, config=self.config, model_spec=MODEL_SPEC)
         model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
         model, _ = prepare_model_components(model, context)
+        self.assertTrue(model.model.language_model.layers[0].self_attn.convolve_after_exchange)
         for layer in model.model.language_model.layers[1:]:
             self.assertIsInstance(layer.self_attn, CPGlmExpandedKPool)
             self.assertIs(type(layer.self_attn).compute_indexer_loss, CPGlmKPool.compute_indexer_loss)

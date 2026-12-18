@@ -24,7 +24,7 @@ from hyper_parallel.models import (
     HyperAutoModelForCausalLM,
     HyperAutoModelForImageTextToText,
 )
-from hyper_parallel.models.qwen3_5_moe.adapter.model_setup import prepare_remote_model_setup
+from hyper_parallel.models.qwen3_5_moe.adapter.model_setup import MLA_VLM_ARCHITECTURES, prepare_remote_model_setup
 from hyper_parallel.models.qwen3_5_moe.adapter.mtp_runtime import mtp_distributed_setup
 from hyper_parallel.models.qwen3_5_moe.adapter.vlm_forward import install_qwen_vlm_cp_forward
 from hyper_parallel.models.qwen3_5_moe.modeling_mtp import (
@@ -57,10 +57,10 @@ class HyperAutoMTPForImageTextToText(HyperAutoModelForImageTextToText):
     @classmethod
     def _from_config_parent_class(cls, config: Any, **kwargs: Any) -> Any:
         """Build the native VLM or reuse the trusted MLA full-attention decoder class."""
-        if config.model_type == "qwen36_moe_mla_vl":
-            if not kwargs.get("trust_remote_code") or "Qwen3_6MLAForConditionalGeneration" not in (
-                    config.architectures or ()):
-                raise ValueError("MLA MTP requires a trusted Qwen3_6MLAForConditionalGeneration checkpoint")
+        architecture = MLA_VLM_ARCHITECTURES.get(config.model_type)
+        if architecture is not None:
+            if not kwargs.get("trust_remote_code") or architecture not in (config.architectures or ()):
+                raise ValueError(f"MLA MTP requires a trusted {architecture} checkpoint")
             model = super()._from_config_parent_class(config, **kwargs)
             decoder = model.model.language_model
             text = config.text_config

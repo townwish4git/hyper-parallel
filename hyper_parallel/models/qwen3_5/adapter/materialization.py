@@ -20,8 +20,12 @@ from torch import nn
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 
 
-_TEXT_ROTARY_CLASSES = {"Qwen3_5TextRotaryEmbedding", "Qwen3_5MoeTextRotaryEmbedding"}
-_VISION_ROTARY_CLASSES = {"Qwen3_5VisionRotaryEmbedding", "Qwen3_5MoeVisionRotaryEmbedding"}
+_TEXT_ROTARY_CLASSES = {
+    "Qwen3_5TextRotaryEmbedding", "Qwen3_5MoeTextRotaryEmbedding", "YouZhiV2TextRotaryEmbedding",
+}
+_VISION_ROTARY_CLASSES = {
+    "Qwen3_5VisionRotaryEmbedding", "Qwen3_5MoeVisionRotaryEmbedding", "YouZhiV2VisionRotaryEmbedding",
+}
 
 
 def register_rotary_materialization(model: nn.Module) -> None:

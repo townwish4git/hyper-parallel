@@ -25,6 +25,7 @@ from torch import nn  # pylint: disable=forbidden-backend-import
 
 from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput, chunked_cross_entropy
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest, _commit_forward_rewrite
+from hyper_parallel.models.qwen3_5_moe.adapter.model_setup import VLM_MODEL_TYPES
 
 
 def _chunk_loss_forward(
@@ -70,8 +71,8 @@ def bind_chunk_loss(model: nn.Module) -> None:
     """
     if getattr(model, "_hp_qwen_vlm_chunk_loss_bound", False):
         return
-    if getattr(getattr(model, "config", None), "model_type", None) not in ("qwen3_5", "qwen3_5_moe"):
-        raise TypeError("Qwen VLM Chunk Loss requires model_type='qwen3_5' or 'qwen3_5_moe'")
+    if getattr(getattr(model, "config", None), "model_type", None) not in VLM_MODEL_TYPES:
+        raise TypeError("Qwen VLM Chunk Loss requires a supported Qwen VLM model_type")
     if not isinstance(getattr(model, "model", None), nn.Module):
         raise TypeError("Qwen VLM Chunk Loss requires the multimodal base at model.model")
     head = getattr(model, "lm_head", None)

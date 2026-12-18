@@ -158,8 +158,16 @@ class TestMTPMigration(unittest.TestCase):
         Description: Build a trusted custom VLM and backpropagate the joint loss.
         Expectation: Both attention modules have independent weights and nonzero KV projection gradients.
         """
+        for model_type, architecture in (
+                ("qwen36_moe_mla_vl", "Qwen3_6MLAForConditionalGeneration"),
+                ("youzhi_v2", "YouZhiV2ForConditionalGeneration")):
+            with self.subTest(model_type=model_type):
+                self._check_mla_mtp_decoder(model_type, architecture)
+
+    def _check_mla_mtp_decoder(self, model_type: str, architecture: str) -> None:
         config = self._vision_config(SmokeMLAConfig)
-        config.architectures = ["Qwen3_6MLAForConditionalGeneration"]
+        config.model_type = model_type
+        config.architectures = [architecture]
         remote = Qwen3_6MLAForConditionalGeneration(config)
         build = HyperAutoMTPForImageTextToText._from_config_parent_class
         with self.assertRaisesRegex(ValueError, "trusted"):
@@ -198,6 +206,38 @@ class TestMTPMigration(unittest.TestCase):
         })
         config._attn_implementation = "sdpa"
         return config
+
+    @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
+    def test_mla_chunk_loss_without_mtp(self) -> None:
+        """Feature: Legacy MLA VLM chunked loss.
+
+        Description: Bind the non-MTP objective and compare masked image-text targets with full logits.
+        Expectation: Loss, token count and MLA gradients agree without returning full logits.
+        """
+        config = self._vision_config(SmokeMLAConfig)
+        config.architectures = ["Qwen3_6MLAForConditionalGeneration"]
+        model = Qwen3_6MLAForConditionalGeneration(config).eval()
+        ids = torch.arange(1, 21).unsqueeze(0)
+        ids[:, 3:7] = config.image_token_id
+        inputs = dict(input_ids=ids, mm_token_type_ids=ids.eq(config.image_token_id).long(),
+                      pixel_values=torch.randn(16, 24), image_grid_thw=torch.tensor([[1, 4, 4]]), use_cache=False)
+        targets = torch.nn.functional.pad(ids[:, 1:], (0, 1), value=-100)
+        targets[:, :6] = -100
+        weight = model.model.language_model.layers[0].self_attn.kv_a_proj.weight
+        logits = model(**inputs).logits
+        expected = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
+        expected_grad, = torch.autograd.grad(expected, weight)
+        self.assertGreater(expected_grad.norm().item(), 0)
+        objective = ChunkedCausalLMLoss(chunk_size=7)
+        objective.bind_model(model)
+        self.assertFalse(objective.mtp_enabled)
+        output = model(**objective.prepare_model_inputs(inputs, {"shift_labels": targets}))
+        self.assertIsNone(output.logits)
+        self.assertEqual(output.valid_token_count.item(), targets.ne(-100).sum().item())
+        actual = objective(model_output=output, labels=None)
+        torch.testing.assert_close(actual, expected)
+        actual_grad, = torch.autograd.grad(actual, weight)
+        torch.testing.assert_close(actual_grad, expected_grad)
 
     @arg_mark(["cpu_linux", "cpu_macos"], "level0", "onecard", "essential")
     def test_vlm_mtp_is_opt_in(self) -> None:

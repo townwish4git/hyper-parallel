@@ -19,7 +19,7 @@ from typing import Any
 from transformers import AutoModelForImageTextToText
 
 from hyper_parallel.models import HyperAutoModelForImageTextToText
-from hyper_parallel.models.qwen3_5_moe.adapter.model_setup import prepare_remote_model_setup
+from hyper_parallel.models.qwen3_5_moe.adapter.model_setup import VLM_MODEL_TYPES, prepare_remote_model_setup
 from hyper_parallel.models.qwen3_5_moe.adapter.mtp_builder import build_qwen_mtp
 from hyper_parallel.models.qwen3_5_moe.adapter.vlm_forward import (
     install_qwen_vlm_cp_forward,
@@ -52,7 +52,7 @@ def build_qwen_vlm(pretrained_model_name_or_path: str, *, distributed_setup: Any
     model = HyperAutoModelForImageTextToText.from_pretrained(
         pretrained_model_name_or_path, distributed_setup=distributed_setup, **kwargs,
     )
-    if model.config.model_type not in ("qwen3_5", "qwen3_5_moe", "qwen36_moe_mla_vl"):
+    if model.config.model_type not in VLM_MODEL_TYPES:
         raise ValueError("build_qwen_vlm requires a Qwen dense or MoE multimodal model")
     cp_enabled = distributed_setup is not None and distributed_setup.mesh_context.cp_size > 1
     install_qwen_vlm_cp_forward(model, cp_enabled=cp_enabled)

@@ -18,9 +18,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
 from torch import nn
+from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as hf
 
+from hyper_parallel.models.build_options import FSDP2Config
+from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.qwen3_5_moe.adapter import model_setup, vlm
+from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.models.replacement import ModuleReplacementSpec, compile_module_replacements, module_replacement
 from tests.common.mark_utils import arg_mark
 
@@ -34,6 +39,28 @@ def _identity_factory(*, module, module_fqn, context):
 
 class TestSharedVLMSetup(unittest.TestCase):
     """Keep native recipes unchanged and adapt only the declared MLA family."""
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_youzhiv2_rotary_buffers_survive_materialization(self) -> None:
+        """Feature: YouZhiV2 text and vision RoPE.
+
+        Description: Reproduce the checkpoint class names with compatible HF rotary implementations.
+        Expectation: Rebuilding empty storage restores the native frequencies without adding checkpoint keys.
+        """
+        text = type("YouZhiV2TextRotaryEmbedding", (hf.Qwen3_5MoeTextRotaryEmbedding,), {})
+        vision = type("YouZhiV2VisionRotaryEmbedding", (hf.Qwen3_5MoeVisionRotaryEmbedding,), {})
+        config = hf.Qwen3_5MoeTextConfig(head_dim=128)
+        reference = nn.ModuleList([text(config), vision(32, 20000.0)])
+        with torch.device("meta"):
+            model = nn.ModuleList([text(config), vision(32, 20000.0)])
+        get_model_adapter("youzhi_v2").materialization(model)
+        model.to_empty(device="cpu")
+        for buffer in model.buffers():
+            buffer.fill_(float("nan"))
+        rebuild_materialized_state(model, MaterializationContext(reason="checkpoint_load", device=torch.device("cpu")))
+        self.assertEqual(model.state_dict(), {})
+        for name, expected in reference.named_buffers():
+            torch.testing.assert_close(model.get_buffer(name), expected, rtol=0, atol=0)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_native_model_keeps_original_rules(self):
@@ -86,4 +113,41 @@ class TestSharedVLMSetup(unittest.TestCase):
         self.assertEqual(len(compile_module_replacements(reference, setup.module_replacements).targets), 1)
         reference.model.linear_attn = nn.Linear(2, 2)
         with self.assertRaisesRegex(TypeError, "expected exact Qwen3_5MoeGatedDeltaNet"):
+            compile_module_replacements(reference, setup.module_replacements)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_youzhiv2_reuses_mla_and_resolves_exact_types(self):
+        """Feature: YouZhiV2 shared recipe.
+
+        Description: Resolve a trusted checkpoint using Qwen replacement and FSDP names.
+        Expectation: Preserve exact matching and leave ownership of the vision tower to the planner.
+        """
+        adapter = get_model_adapter("youzhi_v2")
+        self.assertIs(adapter, get_model_adapter("YouZhiV2ForConditionalGeneration"))
+        self.assertIs(adapter.loss, get_model_adapter("Qwen3_6MLAForConditionalGeneration").loss)
+        config = SimpleNamespace(model_type=adapter.model_type, architectures=[adapter.architecture])
+        reference = nn.Module()
+        reference.model = nn.Module()
+        reference.model.visual = nn.Linear(2, 2)
+        rules = []
+        for name, suffix in (("linear_attn", "GatedDeltaNet"), ("experts", "Experts")):
+            native = type("Qwen3_5Moe" + suffix, (nn.Module,), {
+                "__module__": "transformers.models.qwen3_5_moe.modeling_qwen3_5_moe"})
+            setattr(reference.model, name, type("YouZhiV2" + suffix, (nn.Module,), {})())
+            rules.append(ModuleReplacementSpec((f"model.{name}",), _identity_factory, native, True))
+        strategy = FSDP2Config(wrapper_class=["Qwen3_5MoeDecoderLayer", "Embedding", "Qwen3_5MoeVisionBlock"])
+        setup = SimpleNamespace(strategy_config=strategy, module_replacements=rules, plan_overrides={})
+        with patch.object(model_setup.AutoConfig, "from_pretrained", return_value=config), patch.object(
+                vlm.AutoModelForImageTextToText, "from_config", return_value=reference):
+            model_setup.prepare_remote_model_setup(
+                "local-model", setup, {"trust_remote_code": True}, auto_model_class=vlm.AutoModelForImageTextToText,
+            )
+        self.assertEqual(
+            setup.strategy_config.wrapper_class, ["YouZhiV2DecoderLayer", "Embedding", "YouZhiV2VisionBlock"],
+        )
+        self.assertEqual(strategy.wrapper_class[0], "Qwen3_5MoeDecoderLayer")
+        self.assertEqual(setup.plan_overrides, {})
+        self.assertEqual(len(compile_module_replacements(reference, setup.module_replacements).targets), 2)
+        reference.model.experts = nn.Linear(2, 2)
+        with self.assertRaisesRegex(TypeError, "expected exact YouZhiV2Experts"):
             compile_module_replacements(reference, setup.module_replacements)

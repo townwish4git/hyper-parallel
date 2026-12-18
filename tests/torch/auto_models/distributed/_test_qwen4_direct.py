@@ -25,7 +25,7 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
 from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import HyperAutoModelForImageTextToText
-from hyper_parallel.models.qwen4_exp.adapter.vlm import (
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
 )
 from hyper_parallel.trainer.config.parallelism import (

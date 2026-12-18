@@ -35,8 +35,8 @@ from hyper_parallel.core.fully_shard.state_dict_utils import (
 )
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.models.qwen4_exp.adapter.checkpoint import convert_gdn_state
-from hyper_parallel.models.qwen4_exp.adapter.vlm import build_model
+from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
 from hyper_parallel.trainer.config.parallelism import (
     normalize_distributed_setup_overrides,
 )
@@ -139,7 +139,12 @@ def _build(case, state):
     if case == "hf":
         model = hf.Qwen4ExpForConditionalGeneration(_config()).to("npu")
     else:
-        model = build_model(str(HERE / "config_precision.json"), model_init_dtype="float32", distributed_setup=setup, attn_implementation="sdpa")
+        model = build_model(
+            str(HERE / "config_precision.json"),
+            model_init_dtype="float32",
+            distributed_setup=setup,
+            attn_implementation="sdpa",
+        )
         if world == 1:
             model.to("npu")
         config = _config().text_config

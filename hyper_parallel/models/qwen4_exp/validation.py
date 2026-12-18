@@ -34,7 +34,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.models.qwen4_exp.adapter.vlm import build_model
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
 from hyper_parallel.models.validation_spec import (
     DataValidationSpec,
     ModelValidationSpec,
@@ -48,7 +48,7 @@ from hyper_parallel.trainer.config.parallelism import (
 )
 from hyper_parallel.trainer.config.parser import load_training_config
 
-_RECIPES = Path(__file__).resolve().parents[1] / "recipes"
+_RECIPES = Path(__file__).resolve().parent / "recipes"
 _CONFIG = _RECIPES / "config_precision.json"
 
 

@@ -56,6 +56,7 @@ from hyper_parallel.distributed.activation_checkpoint import (
     _apply_activation_checkpointing,
 )
 from hyper_parallel.distributed.compile import (
+    _normalize_compile_config,
     _resolve_compile_config,
     apply_compile,
 )
@@ -86,7 +87,7 @@ logger = logging.getLogger(__name__)
 def instantiate_infrastructure(
     distributed_setup: Optional[DistributedSetup] = None,
     device: Optional[torch.device] = None,
-    compile_config: Optional[CompileConfig] = None,
+    compile_config: Optional[Union[CompileConfig, dict]] = None,
     **kwargs: Any,
 ) -> tuple[Any, Any]:
     """Instantiate distributed infrastructure components.
@@ -96,16 +97,15 @@ def instantiate_infrastructure(
     Args:
         distributed_setup: Normalized topology and planner settings.
         device: Device selected for later model materialization.
+        compile_config: Optional compilation settings.
         **kwargs: Reserved build options.
 
     Returns:
         (sharding_planner, fsdp2_manager) tuple.
 
-    Args:
-        distributed_setup: Distributed training configuration.
-        device: Target device.
     """
     del kwargs, device
+    compile_config = _normalize_compile_config(compile_config)
     # ShardingPlanner — already implemented in distributed/_builder.
     # DistributedSetup.plan_overrides is the NORMALIZED
     # ``{match: ModuleShardingSpec}`` mapping: the Trainer desugars its raw
@@ -575,17 +575,9 @@ def _materialize_and_load_model(
         timers("pretrained_weights_load").start()
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
             pretrained_path, state, strict_model=False,
-            external_target_fqns=(external_result.target_fqns if external_result else frozenset()),
-            claimed_source_keys=(external_result.source_keys if external_result else frozenset()),
         )
         timers("pretrained_weights_load").stop()
         load_report = state["load_report"]
-        if external_result is not None:
-            load_report = type(load_report)(
-                loaded_keys=tuple(sorted(set(load_report.loaded_keys) | external_result.target_fqns)),
-                missing_keys=load_report.missing_keys,
-                unexpected_keys=load_report.unexpected_keys,
-            )
         load_report = _finalize_model_loading(model, load_report, strict=True)
         model._hp_checkpoint_load_report = load_report  # pylint: disable=protected-access
         reason = "checkpoint_load"
@@ -774,10 +766,9 @@ def _finalize_materialized_model(model: nn.Module, model_init_dtype: Optional[st
         external.check_identities()
 
 
-def _apply_pipeline_partition(model: nn.Module, distributed_setup: Any, compile_config: Any, mesh: Any) -> None:
+def _apply_pipeline_partition(model: nn.Module, distributed_setup: Any, graph_mode_requested: bool, mesh: Any) -> None:
     """Install the eager model partition before sharding and materialization."""
     pipeline_config = getattr(distributed_setup, "pipeline_config", None)
-    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
     if pipeline_config is not None and not graph_mode_requested:
         partition_model(model, mesh, pipeline_config, distributed_setup.pipeline_chunk_index)
 
@@ -855,11 +846,12 @@ def apply_model_infrastructure(
     compile_config, compile_for_execution = _resolve_compile_config(
         compile_config, validate_placement, fsdp2_manager
     )
+    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
     _apply_pre_sharding_features(peft_config, qat_config, fp8_config)
 
     model, weights_mapping = _maybe_apply_module_replacements(
         model, distributed_setup, low_precision_config, load_base_model,
-        graph_compiler=compile_config is not None and compile_config.selects_graph_compiler(),
+        graph_compiler=graph_mode_requested,
     )
     if is_meta_device:
         _apply_materialization_adapter(model)
@@ -871,14 +863,13 @@ def apply_model_infrastructure(
 
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)
 
-    _apply_pipeline_partition(model, distributed_setup, compile_config, mesh)
+    _apply_pipeline_partition(model, distributed_setup, graph_mode_requested, mesh)
 
     # Steps 7-8: plan and apply parameter/activation layouts.
     model, source_shard_info = _plan_and_apply_sharding(
         model, mesh, sharding_planner, is_hf_model, validate_placement,
     )
 
-    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
     # The joint graph applies activation recomputation after tracing.
     if not graph_mode_requested:
         model = _apply_activation_features(

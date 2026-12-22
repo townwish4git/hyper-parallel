@@ -51,15 +51,20 @@ from unittest.mock import MagicMock, call, patch
 
 import torch
 from torch import fx, nn
+from torch._subclasses import FakeTensorMode
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
 from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
-from hyper_parallel.compile.passes.bucketing.bucketing_pass import apply_rs_buckets
+from hyper_parallel.compile.passes.bucketing.bucketing_pass import (
+    FsdpBucketingPass,
+    apply_rs_buckets,
+)
 from hyper_parallel.compile.passes.bucketing.planner import plan_unit_reduce_scatters
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
-    FSDPPass, FsdpParamSpec, FsdpPlan, _GradReductionInfo, _PaddedParam,
+    FSDPPass, FsdpParamSpec, FsdpPlan, SourceGradientReductionPass,
+    _GradReductionInfo, _PaddedParam,
 )
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
@@ -457,6 +462,11 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         cast = gather.args[0]
         self.assertIs(cast.meta.get("autograd_backward"), True)
         self.assertNotIn("autograd_backward", cast.args[0].meta)
+        wait = next(iter(gather.users))
+        self.assertIs(wait.meta["val"], gather.meta["val"])
+        self.assertEqual(wait.meta["val"].dtype, torch.bfloat16)
+        self.assertEqual(tuple(wait.meta["val"].shape), (4, 4))
+        self.assertEqual(wait.meta["val"].device, cast.meta["val"].device)
         gm.graph.lint()
 
     def test_mixed_precision_gather_skips_only_eliminated_cast_anchor(self):
@@ -542,12 +552,18 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         gm = _odd_joint_graph()
         model = _OddParam()
         self.assertEqual(tuple(model.odd.shape), (3, 4))
+        next(iter(gm.graph.nodes)).meta["val"] = FakeTensorMode().from_tensor(model.odd)
 
         with _patch_dist(world_size=2, rank=0, initialized=True):
             result = pas.run(gm, cfg, model=model, fsdp_group_name="fsdp")
 
         self.assertIs(result, gm, "run() should return the same graph_module")
         # 3 rows, degree 2 -> padded to 4 -> this rank owns a uniform 2-row shard.
+        gather = next(node for node in gm.graph.nodes if node.meta.get("comm_type") == "fsdp_all_gather")
+        wait = next(iter(gather.users))
+        narrow = next(node for node in wait.users if node.target == torch.ops.aten.narrow.default)
+        self.assertEqual(tuple(wait.meta["val"].shape), (4, 4))
+        self.assertEqual(tuple(narrow.meta["val"].shape), (3, 4))
         self.assertEqual(
             tuple(model.odd.shape),
             (2, 4),
@@ -611,6 +627,12 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         replica = next(node for node in gm.graph.nodes if node.meta.get("comm_type") == "dp_all_reduce"
                        and node.meta["param_name"] == "bias")
         self.assertEqual(replica.args[0].args, (source[0],))
+        bridge = source[0].args[0]
+        self.assertEqual(bridge.target, torch.ops.aten.contiguous.default)
+        self.assertTrue(
+            bridge.meta.get("fsdp_grad_reduction_prepare"),
+            "the source bridge must let PpPass reach the primary reduce_scatter",
+        )
 
     def test_unit_binding_overrides_default_group(self) -> None:
         """Bound parameters use their unit group; others retain the dense group."""
@@ -786,10 +808,51 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         scales = [node for node in graph_module.graph.nodes if node.target == torch.ops.aten.mul.Tensor]
         self.assertEqual([node.args[1] for node in scales], [0.25])
         self.assertEqual(scales[0].args[0].name, "grad_lin_weight")
+        self.assertTrue(
+            scales[0].meta.get("fsdp_grad_reduction_prepare"),
+            "PpPass needs the prep tag to pin the replicated-branch scale node",
+        )
         for node in reductions:
             self.assertEqual(node.args[1], "sum" if node.args[-1] == "edp" else "avg")
             if node.args[-1] == "edp":
                 self.assertIs(node.args[0].args[0], scales[0])
+
+    def _assert_expert_group_wiring(self, gm, degree: int) -> None:
+        """Check the dense/expert collective groups produced for ``degree``."""
+        expected_gathers = {"lin.bias": (4, "dense")}
+        if degree > 1:
+            expected_gathers["lin.weight"] = (degree, "edp")
+        gathers = {
+            node.meta["param_name"]: node.args[1:]
+            for node in gm.graph.nodes
+            if node.meta.get("comm_type") == "fsdp_all_gather"
+        }
+        self.assertEqual(gathers, expected_gathers)
+        self.assertEqual(_count_targets(gm, "constant_pad_nd"), 1)
+        self.assertEqual(_count_targets(gm, "narrow"), 1)
+        reductions = [
+            node for node in gm.graph.nodes
+            if node.meta.get("comm_type") == "fsdp_reduce_scatter"
+        ]
+        self.assertEqual(
+            {node.args[2:] for node in reductions}, set(expected_gathers.values())
+        )
+        self.assertTrue(all(
+            node.args[0].target == torch.ops.aten.contiguous.default
+            for node in reductions
+        ))
+        replicated = [
+            node for node in gm.graph.nodes
+            if node.meta.get("comm_type") == "fsdp_all_reduce"
+        ]
+        self.assertEqual([node.args[2] for node in replicated], ["dense"])
+        groups = {
+            node.meta["comm_group"]
+            for node in gm.graph.nodes
+            if "comm_group" in node.meta
+        }
+        self.assertEqual(groups, {"dense", "edp"} if degree > 1 else {"dense"})
+        self._assert_gradient_reductions(gm, reductions)
 
     def test_expert_group_with_dense_padding_and_scalar_reduction(self):
         """Keep dense padding/scalar sync while experts shard or stay local."""
@@ -822,22 +885,7 @@ class TestFSDPPassRunSharding(unittest.TestCase):
                 torch.testing.assert_close(model.lin.weight, expected_weight, atol=0, rtol=0)
                 torch.testing.assert_close(model.lin.bias, torch.zeros(1), atol=0, rtol=0)
                 self.assertEqual(model.extra.ndim, 0)
-                gathers = {node.meta["param_name"]: node.args[1:] for node in gm.graph.nodes
-                           if node.meta.get("comm_type") == "fsdp_all_gather"}
-                expected_gathers = {"lin.bias": (4, "dense")}
-                if degree > 1:
-                    expected_gathers["lin.weight"] = (degree, "edp")
-                self.assertEqual(gathers, expected_gathers)
-                self.assertEqual(_count_targets(gm, "constant_pad_nd"), 1)
-                self.assertEqual(_count_targets(gm, "narrow"), 1)
-                reductions = [node for node in gm.graph.nodes if node.meta.get("comm_type") == "fsdp_reduce_scatter"]
-                self.assertEqual({node.args[2:] for node in reductions}, set(expected_gathers.values()))
-                self.assertTrue(all(node.args[0].target == torch.ops.aten.contiguous.default for node in reductions))
-                replicated = [node for node in gm.graph.nodes if node.meta.get("comm_type") == "fsdp_all_reduce"]
-                self.assertEqual([node.args[2] for node in replicated], ["dense"])
-                groups = {node.meta["comm_group"] for node in gm.graph.nodes if "comm_group" in node.meta}
-                self.assertEqual(groups, {"dense", "edp"} if degree > 1 else {"dense"})
-                self._assert_gradient_reductions(gm, reductions)
+                self._assert_expert_group_wiring(gm, degree)
 
     def test_expert_only_edp1_normalizes_without_collectives(self):
         """A singleton expert group still normalizes by the explicit DP domain."""
@@ -1225,6 +1273,127 @@ class TestFSDPPassHelpers(unittest.TestCase):
             [0, 1, 2],
             f"fallback should return all state indices, got {result}",
         )
+
+
+class TestFsdpBucketingGroups(unittest.TestCase):
+    """Bucketing resolves only the groups present in the active DP/EDP plan."""
+
+    def test_ddp_edp_does_not_resolve_unregistered_fsdp_group(self):
+        """DDP+EDP fusion must not resolve the dense-only 'fsdp' group name."""
+        gm = _linear_joint_graph()
+        plan = FsdpPlan({
+            "weight": FsdpParamSpec("dp_replicate", 2, mode="replicate"),
+            "bias": FsdpParamSpec(
+                "fsdp_expert",
+                2,
+                replicate_group_name="fsdp_expert_replicate",
+                replicate_degree=2,
+            ),
+        })
+        mock_dist = MagicMock()
+        mock_dist.is_initialized.return_value = True
+        mock_dist.get_world_size.return_value = 2
+        mock_dist.get_process_group_ranks.return_value = (0, 1)
+
+        def fill_reports(output, obj, group=None):
+            del group
+            output[:] = [obj for _ in output]
+
+        mock_dist.all_gather_object.side_effect = fill_reports
+        resolved = []
+
+        def resolve(name):
+            if name == "fsdp":
+                raise AssertionError("dense-only 'fsdp' group must not be resolved")
+            resolved.append(name)
+            return MagicMock()
+
+        with (
+            patch(
+                "hyper_parallel.compile.passes.bucketing.bucketing_pass.dist",
+                mock_dist,
+            ),
+            patch(
+                "hyper_parallel.compile.passes.bucketing.bucketing_pass."
+                "_resolve_process_group",
+                side_effect=resolve,
+            ),
+        ):
+            FsdpBucketingPass().run(
+                gm,
+                PassConfig(
+                    fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=2
+                ),
+                fsdp_group_name="fsdp",
+                fsdp_plan=plan,
+                fsdp_unit_order={"weight": (0, 0)},
+                comm_fusion=True,
+            )
+        self.assertEqual(set(resolved), {"dp_replicate", "fsdp_expert"})
+
+
+class TestSourceGradientReductionPass(unittest.TestCase):
+    """Source-layout gradient sync when dense FSDP sharding is disabled."""
+
+    def test_scales_and_reduces_source_gradients_without_fsdp(self):
+        """Apply the loss-domain scale and SUM replicated source-axis all-reduce."""
+        gm = _linear_joint_graph()
+        model = nn.Linear(4, 4)
+        policies = dict.fromkeys(("weight", "bias"), GradientReduction("sum", 2))
+        with _patch_dist(world_size=2):
+            result = SourceGradientReductionPass().run(
+                gm,
+                PassConfig(fsdp_enabled=False),
+                model=model,
+                gradient_reductions=policies,
+                source_gradient_groups={"bias": "tp"},
+            )
+        self.assertIs(result, gm)
+        gm.graph.lint()
+        scales = [
+            node for node in gm.graph.nodes
+            if node.target == torch.ops.aten.mul.Tensor
+        ]
+        self.assertEqual([node.args[1] for node in scales], [0.5, 0.5])
+        self.assertTrue(all(
+            node.meta.get("fsdp_grad_reduction_prepare") for node in scales
+        ))
+        self.assertTrue(all(node.meta.get("autograd_backward") for node in scales))
+        source = [
+            node for node in gm.graph.nodes
+            if node.meta.get("comm_type") == "source_all_reduce"
+        ]
+        self.assertEqual(len(source), 1)
+        self.assertEqual(source[0].args[1:], ("sum", "tp"))
+        self.assertEqual(source[0].meta["param_name"], "bias")
+        bridge = source[0].args[0]
+        self.assertEqual(bridge.target, torch.ops.aten.contiguous.default)
+        self.assertTrue(bridge.meta.get("fsdp_grad_reduction_prepare"))
+        wait = next(
+            node for node in gm.graph.nodes
+            if node.meta.get("fsdp_grad_reduction_wait")
+        )
+        self.assertEqual(wait.meta["param_name"], "bias")
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        self.assertIs(output.args[0][2], wait)
+
+    def test_skips_when_fsdp_enabled(self):
+        """FSDPPass owns source reduction when dense DP is enabled."""
+        gm = _linear_joint_graph()
+        model = nn.Linear(4, 4)
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        before = output.args[0]
+        with _patch_dist(world_size=2):
+            SourceGradientReductionPass().run(
+                gm,
+                PassConfig(fsdp_enabled=True),
+                model=model,
+                gradient_reductions=dict.fromkeys(
+                    ("weight", "bias"), GradientReduction("sum", 2)
+                ),
+            )
+        self.assertEqual(output.args[0], before)
+        self.assertEqual(_count_targets(gm, "all_reduce"), 0)
 
 
 class TestGraphGradientReduction(unittest.TestCase):

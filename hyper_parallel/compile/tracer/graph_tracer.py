@@ -64,7 +64,7 @@ import warnings
 from collections.abc import Callable, Generator
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
@@ -79,7 +79,7 @@ from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils import stateless
 
 from ..mixed_precision import GraphMixedPrecision
-from .dynamic_shapes import InputGuards, build_symbolic_inputs
+from .dynamic_shapes import InputGuards, build_symbolic_inputs, has_dynamic_marks, marked_input_context
 
 if TYPE_CHECKING:
     from hyper_parallel.compile.graph_shard_init import GraphInitShard
@@ -235,6 +235,7 @@ class JointGraph:
     state_fqns: List[str]
     example_inputs: tuple
     input_guards: InputGuards | None = None
+    unused_params: set[str] = field(default_factory=set)
 
 
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
@@ -288,26 +289,10 @@ def _iter_node_args(node: torch.fx.Node):
                     yield x
 
 
-def _output_args(fx_g: torch.fx.GraphModule) -> List[torch.fx.Node]:
-    """Return the flattened forward arg list of the graph's ``output`` node."""
-    out_node = next((n for n in fx_g.graph.nodes if n.op == "output"), None)
-    if out_node is None:
-        return []
-    args: List[torch.fx.Node] = []
-    for a in out_node.args:
-        if isinstance(a, torch.fx.Node):
-            args.append(a)
-        elif isinstance(a, (tuple, list)):
-            for x in a:
-                if isinstance(x, torch.fx.Node):
-                    args.append(x)
-    return args
-
-
-def _ancestors_of(node: torch.fx.Node) -> set:
-    """Return the transitive producers of ``node`` (excluding ``node``)."""
-    ancestors = set()
-    dq = deque([node])
+def _loss_producers(outputs) -> set:
+    """Collect the forward losses and their transitive producers once."""
+    ancestors = {node for node in outputs if isinstance(node, torch.fx.Node)}
+    dq = deque(ancestors)
     while dq:
         cur = dq.popleft()
         for a in _iter_node_args(cur):
@@ -328,7 +313,23 @@ def _has_module_stack(node: torch.fx.Node) -> bool:
     return bool(node.meta.get("nn_module_stack"))
 
 
-def _annotate_autograd_backward(fx_g: torch.fx.GraphModule) -> None:
+def _initial_backward_seeds(
+    grad_seeds: list[Any], fwd_loss_nodes: set[torch.fx.Node]
+) -> list[torch.fx.Node]:
+    """Select stack-less gradient outputs that seed the backward dataflow."""
+    seeds: list[torch.fx.Node] = []
+    for seed in grad_seeds:
+        if (
+            isinstance(seed, torch.fx.Node)
+            and not _has_module_stack(seed)
+            and seed.op != "placeholder"
+            and seed not in fwd_loss_nodes
+        ):
+            seeds.append(seed)
+    return seeds
+
+
+def _annotate_autograd_backward(fx_g: torch.fx.GraphModule, num_named_losses: int = 0) -> None:
     """Tag backward nodes with ``meta['autograd_backward'] = True``.
 
     Stock torch's make_fx (without the torchtitan ``_patch_engine_backward``
@@ -336,51 +337,28 @@ def _annotate_autograd_backward(fx_g: torch.fx.GraphModule) -> None:
     passes that split the joint graph into fwd/bwd halves get nothing to key
     on. This reconstructs the tag structurally.
 
-    The joint graph's ``output`` returns ``[loss, grad_0, ... grad_n]``. The
-    loss and the nodes feeding it (logits, loss reduction, ``getitem`` of the
-    loss value) are forward even though they live outside any module and so
-    carry no ``nn_module_stack``. Every other output is a parameter gradient
-    produced by ``torch.autograd.grad``.
-
-    Two pre-computed sets separate the halves:
-
-    - ``fwd_loss_nodes``: the transitive producers of ``loss`` — the logits,
-      the shift/reshape that makes the loss target, and the loss reduction
-      itself. These are forward (they are the loss *source*); backward is
-      computed *from* them.
-    - ``bwd_nodes``: ``call_function`` nodes reachable from the parameter
-      gradients (``output[1:]``) that carry no ``nn_module_stack`` and are
-      not in ``fwd_loss_nodes``. The module stack is only recorded while a
-      traced module ``forward`` runs, so autograd-engine nodes have none.
-      Walking backward and stopping at forward boundaries (stack-bearing
-      nodes or the loss source) spans exactly the backward half.
+    The joint output is ``[loss, *grads, *named_losses]``. Named losses
+    can aggregate activations across modules outside any module stack.
+    Treating these reductions as backward consumers causes activation
+    checkpointing to rematerialize all those modules at once.
     """
-    output = _output_args(fx_g)
-    if not output:
+    out_node = next((n for n in fx_g.graph.nodes if n.op == "output"), None)
+    if out_node is None:
         return
-    loss_node = output[0]
-    grad_seeds = output[1:]
-
-    # Forward loss chain: everything that flows INTO the loss. Backward is
-    # computed from the loss, so these are forward regardless of whether any
-    # module recorded them (they may sit in ``train_fn``, outside modules).
-    fwd_loss_nodes = _ancestors_of(loss_node)
-    fwd_loss_nodes.add(loss_node)
+    output = out_node.args[0]
+    if not isinstance(output, (tuple, list)) or not output:
+        return
+    grad_end = len(output) - num_named_losses
+    grad_seeds = torch.utils._pytree.tree_leaves(output[1:grad_end])
+    fwd_loss_nodes = _loss_producers([output[0], *output[grad_end:]])
 
     # BFS backward over dataflow from the gradient outputs, marking every
     # stack-less, non-loss-source node as backward. Stack-bearing nodes are
     # forward (module boundaries); loss-source nodes are forward (the loss is
     # the backward's *source*, not part of it).
-    bwd_nodes = set()
-    dq = deque()
-    for seed in grad_seeds:
-        if (
-            not _has_module_stack(seed)
-            and seed.op != "placeholder"
-            and seed not in fwd_loss_nodes
-        ):
-            bwd_nodes.add(seed)
-            dq.append(seed)
+    seeds = _initial_backward_seeds(grad_seeds, fwd_loss_nodes)
+    bwd_nodes = set(seeds)
+    dq = deque(seeds)
     while dq:
         n = dq.popleft()
         for a in _iter_node_args(n):
@@ -499,6 +477,16 @@ def _input_meta(x: Any) -> Any:
     return x
 
 
+def _reject_state_aliases(state: dict[str, torch.Tensor], inputs: list[Any]) -> None:
+    """Keep user inputs independent of state that graph passes may shard or prune."""
+    tensors = [value for value in inputs if isinstance(value, torch.Tensor)]
+    identities = {id(value) for value in tensors}
+    storages = {value.untyped_storage() for value in tensors if value.layout == torch.strided}
+    for name, value in state.items():
+        if id(value) in identities or (value.layout == torch.strided and value.untyped_storage() in storages):
+            raise ValueError(f"Graph input aliases model parameter or buffer {name!r}. Pass an independent copy.")
+
+
 def _validate_trace_leaves(leaves: list[Any]) -> None:
     """Reject state or input objects that cannot become explicit FX inputs."""
     for leaf in leaves:
@@ -523,13 +511,14 @@ def _make_fwd_bwd_fn(
     state_spec: Any,
     user_inputs_spec: Any,
     mixed_precision: GraphMixedPrecision | None = None,
-) -> tuple[Callable, list[str]]:
+) -> tuple[Callable, list[str], set[str]]:
     """Build the joint callable and its named-loss output metadata."""
     num_state_inputs = len(state_fqns)
     # ``_fwd_bwd_fn`` communicates the traced ``loss_dict`` key order to the
     # enclosing scope through this box (plain closure writes cannot escape
     # the nested ``def``); the keys are attached to the GraphModule below.
     loss_dict_keys_box: list[str] = []
+    unused_params: set[str] = set()
 
     def _fwd_bwd_fn(*plain_args):
         state_wrapped = plain_args[:num_state_inputs]
@@ -576,6 +565,7 @@ def _make_fwd_bwd_fn(
         processed_grads = []
         for (name, param), grad in zip(params.items(), grads):
             if grad is None:
+                unused_params.add(name)
                 grad = torch.zeros_like(param)
             if mixed_precision is not None:
                 grad = mixed_precision.cast_gradient(name, grad)
@@ -583,7 +573,7 @@ def _make_fwd_bwd_fn(
 
         return [loss] + processed_grads + loss_dict_values
 
-    return _fwd_bwd_fn, loss_dict_keys_box
+    return _fwd_bwd_fn, loss_dict_keys_box, unused_params
 
 
 def _annotate_fsdp_compute_dtypes(
@@ -634,6 +624,17 @@ def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
     }
 
 
+def _resolve_dynamic_dims(
+    dynamic: bool, dynamic_arg_dims: dict[str, int | list[int]] | None, marked: bool
+) -> dict[str, int | list[int]] | None:
+    """Select only producer-marked dimensions when the caller requested a static trace."""
+    if not isinstance(dynamic, bool):
+        raise ValueError("dynamic must be a bool")
+    if marked and not dynamic and dynamic_arg_dims is None:
+        return {}
+    return dynamic_arg_dims
+
+
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
@@ -654,6 +655,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         dynamic: Symbolize all user tensor dimensions when no explicit mapping is supplied.
         dynamic_arg_dims: Dotted input paths to dynamic dimensions (supports negative indices).
             Providing a mapping enables selective symbolic tracing, even when dynamic is False.
+            Producer-marked input dimensions supplement this mapping.
             Parameters and buffers always remain static.
         mixed_precision: Resolved FSDP policy for capture without eager HSDP hooks.
 
@@ -682,9 +684,10 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(inputs)
 
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
+    _reject_state_aliases(model_state, user_inputs_flat)
 
-    if not isinstance(dynamic, bool):
-        raise ValueError("dynamic must be a bool")
+    marked = has_dynamic_marks(user_inputs_flat)
+    dynamic_arg_dims = _resolve_dynamic_dims(dynamic, dynamic_arg_dims, marked)
     symbolic = dynamic or dynamic_arg_dims is not None
     if symbolic:
         fake_mode, fake_args = build_symbolic_inputs(state_flat, inputs, dynamic_arg_dims)
@@ -695,7 +698,8 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     fake_args = _restore_logical_fake_parameters(fake_mode, fake_args, model_state, shards)
     num_state_inputs = len(state_flat)
 
-    _fwd_bwd_fn, loss_dict_keys_box = _make_fwd_bwd_fn(  # pylint: disable=C0103
+    fake_inputs = fake_args[num_state_inputs:]
+    _fwd_bwd_fn, loss_dict_keys_box, unused_params = _make_fwd_bwd_fn(  # pylint: disable=C0103
         model, train_fn, state_fqns, state_is_param, state_spec, user_inputs_spec, mixed_precision
     )
 
@@ -716,6 +720,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         _skip_nested_compile(),
         torch.autograd.set_multithreading_enabled(False),
         _non_strict_tracing_context(),
+        marked_input_context() if marked else contextlib.nullcontext(),
         mixed_precision.module_casts() if mixed_precision is not None else contextlib.nullcontext(),
     ):
         # Native constant padding can specialize SymInt sizes (notably on
@@ -734,7 +739,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # fwd/bwd halves with no ``autograd_backward`` meta to key on.
     # ``_annotate_autograd_backward`` reconstructs the tag structurally so
     # ``PpPass`` can classify both halves.
-    _annotate_autograd_backward(traced_graph)
+    _annotate_autograd_backward(traced_graph, len(loss_dict_keys_box))
 
     # Copy forward metadata (nn_module_stack/stack_trace) to backward nodes so
     # passes can match nodes by module FQN on both halves of the joint graph.
@@ -777,11 +782,29 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         num_layers=num_layers,
         state_fqns=state_fqns,
         example_inputs=fake_args,
-        input_guards=(
-            InputGuards(user_inputs_flat, fake_args[num_state_inputs:], fake_mode.shape_env)
-            if symbolic else None
-        ),
+        unused_params=unused_params,
+        input_guards=InputGuards(user_inputs_flat, fake_inputs, fake_mode.shape_env if symbolic else None),
     )
+
+
+def _validate_trainable_parameters(joint_graph: JointGraph, model: torch.nn.Module, model_state: dict) -> list[str]:
+    """Validate live trainable names and order against the traced joint graph."""
+    trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+    # PP slices state_fqns in place while param_names describes the full trace.
+    expected = [name for name in joint_graph.param_names if name in model_state]
+    if trainable != expected:
+        raise ValueError("Trainable parameter names changed since tracing. Recompile before running the graph.")
+    return trainable
+
+
+def _restore_unused_gradients(joint_graph: JointGraph, trainable: list[str], grads: list) -> None:
+    """Restore None for unused parameters after all graph reductions finish."""
+    # Keep tensor slots through all graph passes and collectives. Only restore
+    # missing gradients after reductions so optimizers can skip these parameters.
+    if joint_graph.unused_params:
+        for index, name in enumerate(trainable):
+            if name in joint_graph.unused_params:
+                grads[index] = None
 
 
 def run_traced_graph(
@@ -816,7 +839,8 @@ def run_traced_graph(
 
     Returns:
         tuple: (loss, grads, loss_dict) where ``grads`` aligns with the
-        model's trainable parameter list and ``loss_dict`` maps the traced
+        model's trainable parameter list (unused gradients are None)
+        and ``loss_dict`` maps the traced
         loss names to their graph outputs (empty when ``train_fn`` returned
         a bare loss tensor).
     """
@@ -827,6 +851,8 @@ def run_traced_graph(
             f"  Traced: {joint_graph.state_fqns}\n"
             f"  Got:    {list(model_state.keys())}"
         )
+
+    trainable = _validate_trainable_parameters(joint_graph, model, model_state)
 
     user_flat, user_spec = torch.utils._pytree.tree_flatten(inputs)
     traced_spec = getattr(joint_graph.graph_module, "user_inputs_spec", None)
@@ -840,8 +866,13 @@ def run_traced_graph(
 
     state_flat, _ = torch.utils._pytree.tree_flatten({"model": model_state})
 
+    # The whole-step PP entry supplies all microbatches here even when it
+    # validates their individual input layouts separately.
+    _reject_state_aliases(model_state, user_flat)
     if validate_inputs and joint_graph.input_guards is not None:
-        joint_graph.input_guards.validate(user_flat)
+        schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
+        guard_inputs = schedule.guard_inputs(user_flat) if schedule is not None else user_flat
+        joint_graph.input_guards.validate(guard_inputs)
 
     flat_inputs = list(state_flat) + list(user_flat)
 
@@ -864,4 +895,5 @@ def run_traced_graph(
         )
     else:
         loss, grads, loss_dict = outputs, [], {}
+    _restore_unused_gradients(joint_graph, trainable, grads)
     return loss, grads, loss_dict

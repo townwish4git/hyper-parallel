@@ -66,7 +66,10 @@ _SCENARIOS = (
         "--fsdp_config.dp_shard_size=4",
     )),
     ("fsdp_cpu_offload", (
-        "--model.num_hidden_layers=16",
+        "--model.config.num_hidden_layers=16",
+        "--model.config.v41_compress_ratios=[0,0,2,2,2,2,2,2,2,2,2,2,2,2,2,2]",
+        "--model.config.v41_kv_source_layer_ids=[2,8,14]",
+        "--model.config.v41_index_source_layer_ids=[2,8,14]",
         "--fsdp_config.enable_offload=true",
     )),
     ("attention_swap", (
@@ -90,7 +93,7 @@ def _write_recipe(directory: Path, assets: dict) -> Path:
     engram_path = directory / "engram_depth_preserving_d4.json"
     asset_tool = (
         Path(__file__).resolve().parents[3]
-        / "hyper_parallel/models/deepseek_v41/tools/prepare_deepseek_v41_assets.py"
+        / "hyper_parallel/models/deepseek_v41/engram_assets.py"
     )
     subprocess.run(
         [
@@ -160,7 +163,7 @@ def test_dryrun_memory_reconciles_with_real_training():
                 "--standalone", "--nproc_per_node=8",
                 "--module", "hyper_parallel.tools.dryrun", str(recipe),
                 *overrides,
-                f"--dry_run.snapshot.path={dry_dir}",
+                f"--memory.save_path={dry_dir}",
             ])
             real_result = _run([
                 sys.executable, "-m", "torch.distributed.run",

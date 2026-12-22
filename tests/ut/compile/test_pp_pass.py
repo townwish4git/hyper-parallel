@@ -76,6 +76,7 @@ Review follow-ups:
 # per-microbatch helpers to assert activation lifetimes.
 # pylint: disable=abstract-method,protected-access
 
+import operator
 import queue
 import threading
 import unittest
@@ -96,14 +97,19 @@ from tests.ut.compile.inductor_stub import install_regional_inductor_stub
 # the executable test double so the numeric Inductor check still runs.
 install_regional_inductor_stub()
 
-from hyper_parallel.compile.pass_config import PP_SCHEDULES, PassConfig  # pylint: disable=C0413
+from hyper_parallel.compile.compiler import GraphCompiler  # pylint: disable=C0413
+from hyper_parallel.compile.pass_config import PP_SCHEDULES, GradientReduction, PassConfig  # pylint: disable=C0413
 from hyper_parallel.compile.passes.inductor_pass import InductorPass  # pylint: disable=C0413
+from hyper_parallel.compile.passes.parallel.fsdp_pass import (  # pylint: disable=C0413
+    SourceGradientReductionPass,
+)
 from hyper_parallel.compile.passes.parallel.pp_pass import (  # pylint: disable=C0413
     PpPass,
     _BWD,
     _FWD,
     _auto_stage_split,
     _container_stage_plan,
+    _is_fsdp_grad_machinery,
 )
 from hyper_parallel.compile.passes.parallel.pp_schedule import (  # pylint: disable=C0413
     SCHEDULE_REGISTRY,
@@ -554,12 +560,16 @@ class TestPpPassFsdpHybrid(unittest.TestCase):
             with patch(_PP_RESOLVE_PG_PATH, return_value=MagicMock()) as resolve:
                 yield mock_dist, resolve
 
-    def _run(self, gm, model, group_rank=0, cfg=None):
+    def _run(self, gm, model, group_rank=0, cfg=None, from_context=False):
         """Run ``PpPass`` as pp group rank ``group_rank``; return dist + group."""
         cfg = cfg or self._hybrid_cfg()
         with self._hybrid_dist(group_rank) as (mock_dist, resolve):
             PpPass().run(
-                gm, cfg, model=model, pp_group_name="pp"
+                gm,
+                cfg,
+                model=model,
+                pp_group_name="pp",
+                pp_from_context=from_context,
             )
         return mock_dist, resolve.return_value
 
@@ -601,6 +611,26 @@ class TestPpPassFsdpHybrid(unittest.TestCase):
                         MiniLLM(),
                         cfg=self._hybrid_cfg(**overrides),
                     )
+
+    def test_context_topology_allows_hsdp_and_untiled_degrees(self):
+        """A MeshContext-derived pp group trusts the already-validated topology.
+
+        The eager ``MeshContext.build_meshs`` validates the full
+        ``(pp, dp, cp, tp)`` topology, so ``PpPass`` must neither reject HSDP
+        nor require ``pp_degree * dp_degree == world_size`` for this path.
+        """
+        for overrides in ({"dp_mode": "hsdp"}, {"fsdp_degree": 3}):
+            with self.subTest(overrides=overrides):
+                gm = _mini_llm_joint_graph()
+                self._run(
+                    gm,
+                    MiniLLM(),
+                    group_rank=1,
+                    cfg=self._hybrid_cfg(**overrides),
+                    from_context=True,
+                )
+                self.assertEqual(gm.pp_schedule.stage_idx, 1)
+                self.assertEqual(gm.pp_schedule.pp_degree, 2)
 
 
 class TestPpPassStage0(unittest.TestCase):
@@ -1045,6 +1075,118 @@ class TestExplicitStagePlan(unittest.TestCase):
 class TestPropagateAnchorStages(unittest.TestCase):
     """Backward arg stage propagation reaches its fixpoint in one pass."""
 
+    def test_ragged_size_checks_stay_with_their_producer(self):
+        """Keep scalar checks local without letting shape inputs override tensor placement."""
+        graph = fx.Graph()
+        tokens = graph.placeholder("tokens")
+        other = graph.placeholder("other")
+        size = graph.call_function(torch.ops.aten.sym_size.int, (tokens, 0))
+        size.meta["val"] = 8
+        total = graph.call_function(operator.add, (size, size))
+        total.meta["val"] = 16
+        check = graph.call_function(operator.ge, (total, 0))
+        check.meta["autograd_backward"] = True
+        view = graph.call_function(torch.ops.aten.view.default, (other, [size, -1]))
+        view.meta["autograd_backward"] = True
+        graph.output((view, check))
+        stages = {tokens: 0, other: 1}
+        phases = {tokens: "fwd", other: "fwd"}
+        split = PpPass()
+        split._classify_forward_nodes(graph, set(), {}, 2, stages, phases)
+        split._classify_backward_nodes(graph, set(), 2, stages, phases)
+
+        for node, expected in ((total, 0), (check, 0), (view, 1)):
+            self.assertEqual(stages[node], expected, f"{node} stage {stages[node]} != {expected}")
+
+    def test_matmul_backward_crosses_as_tensor(self) -> None:
+        """A downstream weight gradient pulls the fused backward past the input gradient."""
+        graph = fx.Graph()
+        grad, hidden, weight = (graph.placeholder(name) for name in ("grad", "hidden", "weight"))
+        pair = graph.call_function(torch.ops.aten.matmul_backward.default, (grad, hidden, weight, [True, True]))
+        pair.meta["val"] = (torch.empty(2, 3), torch.empty(3, 4))
+        dx = graph.call_function(operator.getitem, (pair, 0))
+        dw = graph.call_function(operator.getitem, (pair, 1))
+        dx.meta["val"], dw.meta["val"] = pair.meta["val"]
+        upstream = graph.call_function(torch.neg, (dx,))
+        graph.output((upstream, dw))
+        module = fx.GraphModule({}, graph)
+        stages = {grad: 1, hidden: 0, weight: 1, pair: 0, dx: 0, dw: 1, upstream: 0}
+        phases = {node: "fwd" if node.op == "placeholder" else "bwd" for node in stages}
+
+        PpPass._propagate_anchor_stages(module, stages, phases)
+        crossing = PpPass._crossing_values(list(graph.nodes), stages, phases, 1, 0, None)
+        spec = PpPass._value_spec(crossing, 0, "gradient")
+        expected = [("tensor", (2, 3), torch.float32, torch.device("cpu"))]
+        self.assertEqual(spec, expected, f"Gradient descriptors {spec} != {expected}")
+        self.assertEqual(crossing, [dx], f"Boundary nodes {crossing} != {[dx]}")
+
+    def test_forward_sequence_boundary_follows_consumers(self) -> None:
+        """Send one selected item or reuse a whole sequence for mixed consumers."""
+        for whole, item_stage in ((False, 1), (True, 1), (True, 0)):
+            with self.subTest(whole=whole, item_stage=item_stage):
+                graph = fx.Graph()
+                value = graph.placeholder("value")
+                pair = graph.call_function(torch.chunk, (value, 2))
+                pair.meta["val"] = torch.arange(6).chunk(2)
+                item = graph.call_function(operator.getitem, (pair, 1))
+                item.meta["val"] = pair.meta["val"][1]
+                result = graph.call_function(torch.neg, (item,))
+                stages = {value: 0, pair: 0, item: item_stage, result: 1}
+                if whole:
+                    joined = graph.call_function(torch.cat, (pair,))
+                    stages[joined] = 1
+                    graph.output((result, joined))
+                else:
+                    graph.output(result)
+                phases = dict.fromkeys(stages, "fwd")
+                module = fx.GraphModule({}, graph)
+                PpPass._propagate_anchor_stages(module, stages, phases)
+                graph.lint()
+                crossing = PpPass._crossing_values(list(graph.nodes), stages, phases, 0, 1, "fwd")
+                expected = [pair] if whole else [item]
+                self.assertEqual(crossing, expected, f"Boundary nodes {crossing} != {expected}")
+
+    def test_direct_gradient_keeps_parameter_stage(self) -> None:
+        """Unpack on the producer even when the projected tensor is a graph output."""
+        graph = fx.Graph()
+        value = graph.placeholder("value")
+        pair = graph.call_function(torch.chunk, (value, 2))
+        sample = torch.arange(6)
+        pair.meta["val"] = sample.chunk(2)
+        grad = graph.call_function(operator.getitem, (pair, 1))
+        grad.meta["val"] = pair.meta["val"][1]
+        graph.output((grad,))
+        module = fx.GraphModule({}, graph)
+        stages = {value: 1, pair: 1, grad: 0}
+        phases = {value: "fwd", pair: "bwd", grad: "bwd"}
+
+        PpPass._propagate_anchor_stages(module, stages, phases)
+        graph.lint()
+        module.recompile()
+        crossing = PpPass._crossing_values(list(graph.nodes), stages, phases, 1, 0, None)
+        self.assertEqual(stages[grad], 0, f"Gradient stage {stages[grad]} != 0")
+        self.assertEqual(crossing, [grad.args[0]], f"Crossing {crossing} != {[grad.args[0]]}")
+        torch.testing.assert_close(module(sample)[0], sample[3:])
+
+    def test_backward_gather_cannot_leave_its_shard(self):
+        """Reject a downstream dependency without moving the wait or its rematerialized view."""
+        graph = fx.Graph()
+        shard = graph.placeholder("shard")
+        gather = graph.call_function(torch.ops._c10d_functional.all_gather_into_tensor, (shard, 2, "fsdp"))
+        gather.meta.update(comm_type="fsdp_all_gather_backward", param_name="layers.0.weight")
+        wait = graph.call_function(torch.ops._c10d_functional.wait_tensor, (gather,))
+        view = graph.call_function(torch.t, (wait,))
+        consumer = graph.call_function(torch.relu, (view,))
+        graph.output(consumer)
+        stages = {shard: 0, gather: 0, wait: 0, view: 0, consumer: 1}
+        phases = {node: "bwd" for node in stages}
+        phases[shard] = "fwd"
+        original = stages.copy()
+
+        with self.assertRaisesRegex(ValueError, r"stage 1.*layers\.0\.weight.*stage 0"):
+            PpPass._propagate_anchor_stages(fx.GraphModule({}, graph), stages, phases)
+        self.assertEqual(stages, original, f"Partial stage moves {stages} != {original}")
+
     def test_transitive_chain_pulled_in_one_reverse_pass(self):
         """Test a downstream-anchored bwd chain pulls its args transitively.
 
@@ -1069,6 +1211,236 @@ class TestPropagateAnchorStages(unittest.TestCase):
         self.assertEqual(node_stage[a1], 2, "direct arg pulled up")
         self.assertEqual(node_stage[a0], 2, "transitive arg pulled up too")
         self.assertEqual(node_stage[x], 0, "fwd-phase arg untouched")
+
+
+class TestFsdpGradReductionBoundary(unittest.TestCase):
+    """FSDP grad-reduction chains stay on the parameter's stage, never P2P."""
+
+    def test_pins_chain_and_excludes_from_crossing(self):
+        """Test a reduce_scatter chain is pinned to its parameter stage.
+
+        Mirrors the PP+FSDP cut bug: the autograd gradient is classified on the
+        downstream stage, so the reduce_scatter/wait chain (which has no
+        FakeTensor ``val``) would otherwise be shipped as a boundary gradient
+        — running the collective on the wrong per-stage DP group and failing to
+        size the P2P receive buffer.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        y = g.placeholder("y")
+        grad = g.call_function(torch.ops.aten.add.Tensor, (x, y))
+        grad.meta["val"] = torch.zeros(4)
+        contig = g.call_function(torch.ops.aten.contiguous.default, (grad,))
+        rs = g.call_function(
+            torch.ops._c10d_functional.reduce_scatter_tensor,  # pylint: disable=protected-access
+            (contig, "sum", 2, "fsdp"),
+        )
+        rs.meta["comm_type"] = "fsdp_reduce_scatter"
+        contig.meta["fsdp_reduce_scatter_prepare"] = rs.name
+        wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (rs,)  # pylint: disable=protected-access
+        )
+        wait.meta["wait_for"] = rs.name
+        wait.meta["fsdp_grad_reduction_wait"] = True
+        use_wait = g.call_function(torch.ops.aten.add.Tensor, (wait, x))
+        use_contig = g.call_function(torch.ops.aten.add.Tensor, (contig, x))
+        use_rs = g.call_function(torch.ops.aten.add.Tensor, (rs, x))
+        g.output([use_wait, use_contig, use_rs])
+        gm = fx.GraphModule({}, g)
+        nodes = [n for n in gm.graph.nodes if n.op not in ("placeholder", "output")]
+
+        stages = {x: 0, y: 1, grad: 1, contig: 1, rs: 1, wait: 1}
+        for use in (use_wait, use_contig, use_rs):
+            stages[use] = 0
+        phase = {n: _BWD for n in stages}
+
+        # Exclusion alone: even with each machinery node having a stage-0 user,
+        # none may be shipped as a boundary value.
+        crossing_before = PpPass._crossing_values(  # pylint: disable=protected-access
+            nodes, dict(stages), phase, 1, 0, None
+        )
+        for machinery in (contig, rs, wait):
+            self.assertNotIn(machinery, crossing_before)
+
+        # Pinning puts the whole reduction chain on the parameter's stage; the
+        # untagged autograd gradient above it stays downstream and crosses.
+        PpPass._pin_grad_reduction_chain(wait, 0, stages)  # pylint: disable=protected-access
+        self.assertEqual(stages[wait], 0)
+        self.assertEqual(stages[rs], 0)
+        self.assertEqual(stages[contig], 0)
+        self.assertEqual(stages[grad], 1, "autograd grad still crosses as P2P")
+
+        crossing_after = PpPass._crossing_values(  # pylint: disable=protected-access
+            nodes, stages, phase, 1, 0, None
+        )
+        self.assertIn(grad, crossing_after)
+        for machinery in (contig, rs, wait):
+            self.assertNotIn(machinery, crossing_after)
+
+    def test_all_gather_wait_is_not_grad_machinery(self):
+        """An FSDP AllGather wait (shares ``wait_for``) is still a legal crossing.
+
+        AllGather waits set the generic ``wait_for`` field too, so keying the
+        gradient-machinery predicate on ``wait_for`` would wrongly drop a
+        legitimate inter-stage activation boundary. Only the dedicated
+        ``fsdp_grad_reduction_wait`` marker (set by the reduction producers)
+        identifies gradient reductions.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        ag = g.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor,  # pylint: disable=protected-access
+            (x, 2, "fsdp"),
+        )
+        ag.meta["comm_type"] = "fsdp_all_gather"
+        wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (ag,)  # pylint: disable=protected-access
+        )
+        wait.meta["wait_for"] = ag.name
+        use = g.call_function(torch.ops.aten.add.Tensor, (wait, x))
+        g.output([use])
+        nodes = [n for n in g.nodes if n.op not in ("placeholder", "output")]
+        stages = {x: 0, ag: 0, wait: 0, use: 1}
+        phase = {n: _FWD for n in stages}
+
+        self.assertFalse(_is_fsdp_grad_machinery(wait))
+        crossing = PpPass._crossing_values(  # pylint: disable=protected-access
+            nodes, stages, phase, 0, 1, _FWD
+        )
+        self.assertIn(wait, crossing, "AllGather wait must remain a boundary value")
+
+        # Pinning must not drag the AllGather wait onto another stage.
+        PpPass._pin_grad_reduction_chain(wait, 1, stages)  # pylint: disable=protected-access
+        self.assertEqual(stages[wait], 0)
+
+    def test_pins_replicated_scale_chain(self):
+        """A replicated-branch scale ``mul`` is pinned through its prep tag.
+
+        The all_reduce branch has no reduce_scatter node to own the
+        ``fsdp_reduce_scatter_prepare`` tag, so the generic
+        ``fsdp_grad_reduction_prepare`` marker keeps the walk going instead of
+        stopping at the scale node.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        y = g.placeholder("y")
+        grad = g.call_function(torch.ops.aten.add.Tensor, (x, y))
+        mul = g.call_function(torch.ops.aten.mul.Tensor, (grad, 0.5))
+        mul.meta["fsdp_grad_reduction_prepare"] = True
+        ar = g.call_function(
+            torch.ops._c10d_functional.all_reduce,  # pylint: disable=protected-access
+            (mul, "sum", "fsdp"),
+        )
+        ar.meta["comm_type"] = "fsdp_all_reduce"
+        wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (ar,)  # pylint: disable=protected-access
+        )
+        wait.meta["wait_for"] = ar.name
+        wait.meta["fsdp_grad_reduction_wait"] = True
+        use = g.call_function(torch.ops.aten.add.Tensor, (wait, x))
+        g.output([use])
+        stages = {x: 0, y: 1, grad: 1, mul: 1, ar: 1, wait: 1, use: 0}
+
+        PpPass._pin_grad_reduction_chain(wait, 0, stages)  # pylint: disable=protected-access
+        self.assertEqual(stages[wait], 0)
+        self.assertEqual(stages[ar], 0)
+        self.assertEqual(stages[mul], 0)
+        self.assertEqual(stages[grad], 1, "untagged autograd grad still crosses")
+
+    def test_source_only_chain_pins_and_slices(self):
+        """A source-only PP+TP gradient chain slices cleanly into both stages."""
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                gm = _mini_llm_joint_graph()
+                model = MiniLLM()
+                source_dist = MagicMock()
+                source_dist.is_initialized.return_value = True
+                source_dist.get_world_size.return_value = 4
+                with patch(
+                    "hyper_parallel.compile.passes.parallel.fsdp_pass.dist",
+                    source_dist,
+                ):
+                    SourceGradientReductionPass().run(
+                        gm,
+                        PassConfig(fsdp_enabled=False),
+                        model=model,
+                        gradient_reductions=dict.fromkeys(
+                            ("embed.bias", "lin1.bias"), GradientReduction("sum", 2)
+                        ),
+                        source_gradient_groups={"embed.bias": "tp"},
+                    )
+                with _patch_dist(world_size=2, rank=rank):
+                    PpPass().run(
+                        gm,
+                        PassConfig(
+                            fsdp_enabled=False,
+                            pp_enabled=True,
+                            pp_degree=2,
+                            pp_microbatch_size=1,
+                        ),
+                        model=model,
+                    )
+                expected = (
+                    {"embed.weight", "embed.bias", "lin0.weight", "lin0.bias"}
+                    if rank == 0
+                    else {"lin1.weight", "lin1.bias", "head.weight", "head.bias"}
+                )
+                self.assertEqual({name for name, _ in model.named_parameters()}, expected)
+
+    def test_pins_through_source_reduction_bridge(self):
+        """The source-reduction ``contiguous`` bridge keeps the primary chain.
+
+        ``_insert_source_gradient_reduction`` wraps the primary reduction in a
+        ``contiguous``; tagging it as preparation lets the walk reach the inner
+        reduce_scatter instead of stopping at the bridge.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        y = g.placeholder("y")
+        grad = g.call_function(torch.ops.aten.add.Tensor, (x, y))
+        contig = g.call_function(torch.ops.aten.contiguous.default, (grad,))
+        rs = g.call_function(
+            torch.ops._c10d_functional.reduce_scatter_tensor,  # pylint: disable=protected-access
+            (contig, "sum", 2, "fsdp"),
+        )
+        rs.meta["comm_type"] = "fsdp_reduce_scatter"
+        contig.meta["fsdp_reduce_scatter_prepare"] = rs.name
+        primary_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (rs,)  # pylint: disable=protected-access
+        )
+        primary_wait.meta["wait_for"] = rs.name
+        primary_wait.meta["fsdp_grad_reduction_wait"] = True
+        bridge = g.call_function(torch.ops.aten.contiguous.default, (primary_wait,))
+        bridge.meta["fsdp_grad_reduction_prepare"] = True
+        src_ar = g.call_function(
+            torch.ops._c10d_functional.all_reduce,  # pylint: disable=protected-access
+            (bridge, "sum", "fsdp_source_0"),
+        )
+        src_ar.meta["comm_type"] = "source_all_reduce"
+        src_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (src_ar,)  # pylint: disable=protected-access
+        )
+        src_wait.meta["wait_for"] = src_ar.name
+        src_wait.meta["fsdp_grad_reduction_wait"] = True
+        use = g.call_function(torch.ops.aten.add.Tensor, (src_wait, x))
+        g.output([use])
+        stages = {
+            x: 0,
+            y: 1,
+            grad: 1,
+            contig: 1,
+            rs: 1,
+            primary_wait: 1,
+            bridge: 1,
+            src_ar: 1,
+            src_wait: 1,
+            use: 0,
+        }
+
+        PpPass._pin_grad_reduction_chain(src_wait, 0, stages)  # pylint: disable=protected-access
+        for node in (src_wait, src_ar, bridge, primary_wait, rs, contig):
+            self.assertEqual(stages[node], 0)
+        self.assertEqual(stages[grad], 1, "untagged autograd grad still crosses")
 
 
 @contextmanager
@@ -1223,6 +1595,31 @@ class TestScheduleGradEquivalence(unittest.TestCase):
     coincide only when there is a single microbatch, so this test uses a
     batch of 4 split into 2 microbatches of 2 to separate them.
     """
+
+    def test_stage_guards_reject_missing_batch_dimension(self) -> None:
+        """Reject scalar replacements before slicing inputs or starting P2P."""
+        cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        joint, model, x, y = _tiny_lm_joint_graph(batch=2)
+        _run_pp(joint.graph_module, model, 0, cfg)
+        with patch.object(joint.graph_module.pp_schedule, "forward") as forward:
+            for index, inputs in enumerate(({"x": x[0, 0], "y": y}, {"x": x, "y": y[0, 0]})):
+                with self.assertRaisesRegex(ValueError, f"batched input {index}"):
+                    run_traced_graph(joint, model, inputs)
+            forward.assert_not_called()
+
+    def test_stage_guards_accept_full_batch(self) -> None:
+        """Guard the retained stage parameters and the sliced microbatch before P2P."""
+        cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        joint, model, x, y = _tiny_lm_joint_graph(batch=2)
+        _run_pp(joint.graph_module, model, 0, cfg)
+        inputs = {"x": x.repeat(2, 1), "y": y.repeat(2, 1)}
+        outputs = [torch.zeros(())] + [torch.zeros_like(param) for param in model.parameters()]
+        with patch.object(joint.graph_module.pp_schedule, "forward", return_value=outputs) as forward:
+            run_traced_graph(joint, model, inputs)
+            model.embed.weight.requires_grad_(False)
+            with self.assertRaisesRegex(ValueError, "Trainable parameter names"):
+                run_traced_graph(joint, model, inputs)
+            forward.assert_called_once()
 
     @staticmethod
     def _sweeps(models, scheds, stage0_inputs, stage1_inputs, num_micro):
@@ -1719,6 +2116,24 @@ class TestScheduleGPipe(unittest.TestCase):
                 [torch.zeros(3, 8)], [0], 0, 2
             )
 
+    def test_whole_tuple_round_trip(self) -> None:
+        """Preserve nested slots and send only concrete leaves in wire order."""
+        sample = torch.arange(6).reshape(2, 3).t()
+        value = (sample, [None, 7, sample.float()])
+        node = fx.Graph().placeholder("pair")
+        node.meta["val"] = value
+        spec = PpPass._value_spec([node], 0, "gradient")
+        schedule = self._make_sched((), (sample,))
+        with _patch_sched_p2p() as store:
+            schedule._send_values([value], 0, 0)
+            count = len(store[("send", 0)])
+            self.assertEqual(count, 3, f"Wire count {count} != 3")
+            received = schedule._recv_values(spec, 1)
+            schedule._flush_pending_sends()
+        self.assertIsInstance(received[0], tuple)
+        self.assertIsInstance(received[0][1], list)
+        torch.testing.assert_close(received, [value])
+
     def test_scalar_boundary_values_packed_as_int64(self):
         """Test sym_size-style scalars ship as 0-d int64 and arrive as ints."""
         state = [torch.zeros(4, 4)]
@@ -1902,6 +2317,65 @@ class TestScheduleRegistry(unittest.TestCase):
 
 class TestPpPassScheduleSelection(unittest.TestCase):
     """``PpPass`` installs the schedule named by ``PassConfig.pp_schedule``."""
+
+    def test_lazy_compile_skipped_pipeline(self) -> None:
+        """Keep the full trace sample when the pipeline pass skips partitioning."""
+        cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        model = TinyLM()
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum(), cfg)
+        x = torch.randint(0, 16, (3, 5))
+        with _patch_dist(initialized=False):
+            loss, _ = compiler.forward_backward(x=x)
+        torch.testing.assert_close(loss, model(x).sum())
+
+    def test_lazy_compile_inferred_single_stage(self) -> None:
+        """All ranks belong to FSDP, so mesh initialization resolves PP to one stage."""
+        cfg = PassConfig(fsdp_enabled=True, fsdp_degree=2, pp_enabled=True, pp_microbatch_size=2)
+        model = TinyLM()
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum(), cfg)
+        x = torch.randint(0, 16, (3, 5))
+        with (
+            _patch_dist(world_size=2) as backend,
+            patch("hyper_parallel.compile.compiler.dist", backend),
+            patch("hyper_parallel.compile.compiler.init_device_mesh"),
+            patch("hyper_parallel.compile.compiler._register_process_group"),
+        ):
+            loss, _ = compiler.forward_backward(x=x)
+        self.assertEqual(cfg.pp_degree, 1)
+        torch.testing.assert_close(loss, model(x).sum())
+
+    def test_differentiable_input_slices(self) -> None:
+        """Explicit and lazy compilation accept slices when leaf and view flags are unused."""
+        x = torch.randint(0, 16, (4, 5))
+        aux = torch.randn(4, 5, 8, requires_grad=True)
+        for explicit in (True, False):
+            with self.subTest(explicit=explicit), _patch_dist(), patch.object(ScheduleGPipe, "forward") as forward:
+                cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+                model = TinyGatedLM()
+                compiler = GraphCompiler(model, lambda model, x, aux: model(x, aux).sum(), cfg)
+                if explicit:
+                    compiler.compile(x=x[:2], aux=aux[:2].detach().requires_grad_())
+
+                forward.side_effect = lambda *args, _model=model: (
+                    torch.tensor(0.),
+                    *(torch.zeros_like(p) for p in _model.parameters()),
+                )
+                compiler.forward_backward(x=x, aux=aux)
+                forward.assert_called_once()
+
+    def test_lazy_compile_full_batch(self) -> None:
+        """Trace two rows but pass all four to the schedule on first use and replay."""
+        cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        model = TinyLM()
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum(), cfg)
+        x = torch.randint(0, 16, (4, 5))
+        with _patch_dist(), patch.object(ScheduleGPipe, "forward") as forward:
+            forward.side_effect = lambda *args: (torch.tensor(0.), *(torch.zeros_like(p) for p in model.parameters()))
+            compiler.forward_backward(x=x)
+            compiler.forward_backward(x=x)
+            self.assertEqual(forward.call_count, 2)
+            self.assertIs(forward.call_args.args[-1], x)
+        self.assertEqual(compiler._joint_graph.inputs[0]["shape"], (2, 5))
 
     def test_installs_configured_schedule(self):
         """Test the default installs GPipe; ``pp_schedule='1f1b'`` installs 1F1B."""

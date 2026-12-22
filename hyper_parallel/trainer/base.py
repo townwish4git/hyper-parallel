@@ -62,7 +62,7 @@ from hyper_parallel.trainer.config import (
 )
 from hyper_parallel.data.dataset_logging import enable_dataset_logging
 from hyper_parallel.data.batching import (
-    OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, TokenBatchLoader, build_dataloader,
+    OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, RuntimeInputAdapter, TokenBatchLoader, build_dataloader,
 )
 from hyper_parallel.data.parallel import DataLoaderParallelContext, create_dataloader_parallel_context
 from hyper_parallel.trainer.runtime.distributed import (
@@ -173,13 +173,12 @@ def _to_swap_optimizer_config(config: OptimizerSwapConfig) -> SwapOptimizerConfi
 
 
 def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
-    """Attach optimizer-state swap to every Adam/AdamW leaf of ``optimizer``.
+    """Attach optimizer-state swap to the Adam, AdamW and Muon leaves of ``optimizer``.
 
     Every YAML optimizer target returns a ``ChainedOptimizer`` of leaf
     optimizers -- also for a single AdamW -- and the fp32 main-parameter wrapper
-    keeps the same leaf containers. The swap runtime wraps one concrete
-    Adam/AdamW and delegates everything else, so it is attached to the leaves
-    and the outer object keeps dispatching.
+    keeps the same leaf containers. Wrap the concrete leaves in place so the
+    outer optimizer and scheduler retain their parameter groups.
 
     Args:
         optimizer: Optimizer built by the configured target, optionally already
@@ -742,6 +741,7 @@ class BaseTrainer(Stateful, ABC):
         """Build the configured optimizer with the runtime model context."""
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
+        self._pending_optimizer_swap: Optional[OptimizerSwapConfig] = None
         monitor = getattr(self, "monitor", None)
         persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
@@ -778,8 +778,6 @@ class BaseTrainer(Stateful, ABC):
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
-            if config.optimizer.swap.enabled:
-                raise ValueError("optimizer.swap.enabled is unsupported with deferred graph optimizer binding")
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
         self.optimizer = (
@@ -788,11 +786,12 @@ class BaseTrainer(Stateful, ABC):
         )
         if persistent_quantized_weights:
             prepare_quantized_parameters(self.model)
-        # Swap is attached after the fp32 main-parameter wrap so leaf optimizers
-        # already reference their final parameters, and the lr scheduler built
-        # right after reads the wrapped ``self.optimizer.param_groups``.
         if config.optimizer.swap.enabled:
-            self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
+            if self._optimizer_needs_layouts:
+                # Swap slots must refer to the final parameter views and any restored state.
+                self._pending_optimizer_swap = config.optimizer.swap
+            else:
+                self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
 
     def _build_lr_scheduler(self) -> None:
         """Build the learning rate scheduler with the configured iteration budget."""
@@ -839,6 +838,16 @@ class BaseTrainer(Stateful, ABC):
             mesh_context=self.mesh,
             source_shard_info=getattr(self.model, "_source_shard_info", None),
         )
+        batch_runtime = getattr(self, "get_batch", None)
+        runtime_adapter = getattr(batch_runtime, "runtime_input_adapter", None)
+        if isinstance(runtime_adapter, RuntimeInputAdapter):
+            self.graph_compiler.dynamic_arg_dims = runtime_adapter.configure_graph_inputs(
+                self.graph_compiler.dynamic_arg_dims,
+                dynamic=self.graph_compiler.dynamic,
+                model=self.model,
+                batch_runtime=batch_runtime,
+            )
+
         # PpPass removes foreign-stage modules from the live model. Align the
         # pre-compile optimizer before any update or checkpoint save so its
         # parameter groups only name parameters the pruned model still owns.
@@ -1101,6 +1110,8 @@ class BaseTrainer(Stateful, ABC):
         # Log-only outputs share the eager/graph path without entering backward loss.
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
+            # Every participating rank must enter collectives before rank-local logging.
+            moe_monitor.sync_aux_loss_metrics()
             aux_loss = moe_monitor.last_mean_aux_loss
             if aux_loss is not None:
                 loss_dict["router_aux_loss"] = aux_loss
@@ -1450,6 +1461,10 @@ class BaseTrainer(Stateful, ABC):
         """
         if self._optimizer_needs_layouts:
             self.optimizer.bind_parameter_layouts(self.graph_compiler.optimizer_parameter_layouts)
+            # The post-compile restore hook may already have bound and loaded the raw leaves.
+            if self._pending_optimizer_swap is not None:
+                self.optimizer = _attach_optimizer_swap(self.optimizer, self._pending_optimizer_swap)
+                self._pending_optimizer_swap = None
         denominator = self._loss_denominator()
         loss = self.loss_normalize(loss, loss_dict, denominator=denominator)
         return loss, self.clip_grad_norm(gradient_divisor=denominator)

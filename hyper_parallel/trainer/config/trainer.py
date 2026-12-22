@@ -127,34 +127,14 @@ class TrainerConfig:
     def _validate_graph_pipeline_topology(
         self, graph_mode: bool, pipeline_parallel: bool
     ) -> None:
-        """Reject graph-PP combinations whose mesh the graph passes cannot build."""
+        """Encoder parallelism still requires a single pipeline stage."""
         if not (graph_mode and pipeline_parallel):
             return
-        if self._sharded_dp_enabled():
-            raise ValueError(
-                "graph-mode pipeline parallelism cannot be combined with "
-                "FSDP/EDP sharding yet: the Trainer always attaches an automodel "
-                "mesh context, and the PP+DP hybrid needs a self-built "
-                "(pp, DP) mesh. Run pure PP (dp_shard_size=1) or disable "
-                "pipeline parallelism"
-            )
-        if self.accelerator.ep_size > 1:
-            raise ValueError(
-                "graph-mode pipeline parallelism cannot be combined with expert "
-                "parallelism yet: Graph EP requires pp_size=1"
-            )
         if self.accelerator.encoder_parallel.enabled:
             raise ValueError(
                 "graph-mode pipeline parallelism cannot be combined with encoder "
                 "parallelism, which requires pp_size=1"
             )
-
-    def _sharded_dp_enabled(self) -> bool:
-        """Whether FSDP/EDP sharding is requested, matching the graph projection."""
-        return (
-            self.fsdp_config.dp_shard_size > 1
-            or self.fsdp_config.edp_shard_size > 1
-        )
 
     def _validate_mpipe(self, eager_pipeline: bool) -> None:
         """Validate the eager-only MPipe VLM topology constraints."""

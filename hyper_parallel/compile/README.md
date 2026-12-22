@@ -29,6 +29,9 @@ pass_config = PassConfig(enable_overlap=True)
 - Parameters/buffers are static inputs (placeholders), not `get_attr` nodes
 - `torch.autograd.grad` runs inside the traced function
 - Uses `FakeTensorMode` + `make_fx` for symbolic tracing
+- Unused parameters have `None` gradients after replay. For each parameter, usage must remain fixed across
+  replays and agree across all ranks in its gradient reduction groups. The compiler does not check this
+  condition. Mismatches can discard gradients or cause deferred collectives to hang.
 
 ### Layer 3: Pass Pipeline
 
@@ -221,14 +224,15 @@ Disable reshard with `PassConfig(fsdp_reshard_after_forward=False)`.
   `r, r + pp_degree, ...`, and `pp_schedule: vpp` (alias
   `interleaved_1f1b`) pipelines them with the classic interleaved-1F1B
   warmup / steady / cooldown order
-- Pure PP: `fsdp_enabled=False`, `pp_degree == world_size`; the PP+FSDP /
-  PP+DDP hybrid uses the 2-D `(pp, DP)` mesh built by the compiler, which
-  registers the intra-stage DP group (`"fsdp"` / `"dp_replicate"`) and the
-  cross-stage `"pp"` group — `FSDPPass` shards parameters over the
-  intra-stage group (its collectives for foreign stages are never copied
-  into the stage slices) and `PpPass` pipelines each DP replica with the
-  same DP replica of the neighbouring stages. PP+HSDP and PP composed with
-  an external `MeshContext` are not supported yet.
+- Pure PP: `fsdp_enabled=False`, `pp_degree == world_size`. The PP+FSDP /
+  PP+DDP hybrid registers the intra-stage DP group (`"fsdp"` /
+  `"dp_replicate"`) and the cross-stage `"pp"` group — `FSDPPass` shards
+  parameters over the intra-stage group (its collectives for foreign stages
+  are never copied into the stage slices) and `PpPass` pipelines each DP
+  replica with the same DP replica of the neighbouring stages. With an eager
+  `MeshContext` the compiler reuses its `pp_mesh` and per-stage tile, which is
+  what makes PP+HSDP and PP+TP/CP compose on the same mesh as eager; without a
+  context it self-builds a 2-D `(pp, DP)` mesh (FSDP/DDP only).
 
 **AutoOverlapPass**:
 
@@ -585,10 +589,22 @@ Add paths for other tensors whose sizes vary, such as
 `train_fn`; BaseTrainer supplies `model_inputs` and `labels`. Use `dynamic: true`
 instead of the mapping to automatically symbolize all user tensor dimensions.
 
-- `dynamic_arg_dims` overrides `dynamic`; unlisted dimensions stay static.
+- `dynamic_arg_dims` overrides `dynamic`. Dimensions marked by
+  `torch._dynamo.mark_dynamic` supplement the mapping and retain
+  their explicit min/max constraints. Other dimensions stay static.
   Nested input paths and negative dimension indices are supported.
 - Model parameters and buffers keep static shapes. Runtime guards reject
   incompatible shapes, metadata and Python constants without recompiling.
+- Static and dynamic graphs check the input structure, tensor metadata,
+  object and storage sharing between inputs, and Python constants. Static
+  graphs also require matching sizes and strides. Pipeline schedules check
+  inputs against the traced microbatch before communication.
+- Keep training computations independent of tensor mutation history and
+  backing allocations. Python branches on `_version`, `.grad`, `is_leaf`,
+  view identity, storage offsets, allocation sizes or exact Python tensor
+  types can be frozen during tracing and silently give incorrect results.
+  Pass any required base tensor or scalar as an explicit input and use it
+  directly in the computation. Reading data through `x._base` is unsupported.
 - Use a representative first batch with dynamic dimensions **greater than 1**;
   sizes 0/1 and shape-dependent Python branches may specialize the graph.
 - Dynamic shapes support joint forward/backward graphs, gradient accumulation
@@ -612,12 +628,12 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 | Axis | Status | Notes |
 |------|--------|-------|
 | FSDP / DDP / HSDP | Implemented | `FSDPPass`; `PassConfig.dp_mode` selects the mode |
-| PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (2-D `(pp, DP)` mesh) |
+| PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (eager `MeshContext.pp_mesh`, or the self-built 2-D `(pp, DP)` fallback without a context) |
 | TP (+ SP / LP) | Via `mesh_context` | TP collectives are baked into automodel boundary forwards; graph mode reuses the mesh |
 | Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective` / `hybrid`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets, `full.exclude_region.save` exclusions) |
 | Activation offload | Implemented | Graph swap follows the eager `activation_checkpoint.*.swap` targets; emitted by `ActivationCheckpointPass` as the `ao::` offload/reload chain; `group_swap` / `cpu_pool` are not implemented yet |
-| PP + HSDP / PP + TP | Planned | HSDP needs a 3-D mesh; TP-in-stage needs per-stage TP collectives in the graph |
-| EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh`, `fsdp_enabled=True`, and `PP=1`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
+| PP + HSDP / PP + TP / PP + CP / PP + EP | Via `MeshContext` | Reuses the eager mesh: `mesh_context.pp_mesh` becomes the cross-stage `"pp"` group and FSDP/HSDP/TP/CP/EP take their per-stage tile (HSDP uses the per-stage 3-D tile). Without a context the self-built 2-D `(pp, DP)` fallback supports FSDP/DDP only |
+| EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh` and `fsdp_enabled=True`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
 
 ## Limitations
 
@@ -629,22 +645,51 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   be padded (eager `fully_shard` rejects scalars too); it stays replicated and
   its gradient is `all_reduce`d over the shard axis (and the `dp_replicate` axis
   for HSDP), so replicas stay synchronized instead of silently diverging.
-- **PP pure / hybrid split**: pure PP runs with `fsdp_enabled=False` and
-  `pp_degree == world_size`. The PP+FSDP / PP+DDP hybrid is supported
-  through the 2-D `(pp, DP)` mesh: set `fsdp_enabled=True`, `pp_enabled=True`
-  and `pp_degree` plus `fsdp_degree` (or `dp_replicate_degree` for DDP) with
-  `pp_degree * dp_degree == world_size`; the compiler registers the
-  intra-stage DP group and the cross-stage `"pp"` group. PP+HSDP (3-D mesh)
-  and PP composed with an external `MeshContext` are not supported yet.
+- **PP pure / hybrid split**: pure PP without a context runs with
+  `fsdp_enabled=False` and `pp_degree == world_size`. The PP+FSDP / PP+DDP
+  hybrid has two paths:
+  - **Eager-mesh reuse** (preferred): supply a `MeshContext` (built by
+    `MeshContext.build_meshs`) and the compiler registers its `pp_mesh` as the
+    cross-stage `"pp"` group, then wires FSDP/HSDP/TP/CP from the per-stage
+    `fsdp_non_moe_mesh` tile. This keeps graph PP on the same device mesh as
+    eager, including PP+HSDP and PP+TP/CP.
+  - **Self-built 2-D fallback** (no context): set `fsdp_enabled=True`,
+    `pp_enabled=True` and `pp_degree` plus `fsdp_degree` (or
+    `dp_replicate_degree` for DDP) with `pp_degree * dp_degree == world_size`;
+    the compiler builds the 2-D `(pp, DP)` mesh and registers the intra-stage
+    DP group. This path supports FSDP/DDP only (HSDP needs the eager mesh).
+  - With the eager-mesh path, a `dp_replicate_size > 1` topology and sharding
+    disabled (`dp_shard_size == 1`) is promoted to `dp_mode="ddp"`: the
+    parameters stay whole and `FSDPPass` all-reduces their gradients over the
+    per-stage `dp_replicate` group, matching eager `fully_shard`, so replicas
+    stay synchronized instead of silently diverging. The same promotion applies
+    without PP: a non-PP mesh with `dp_shard_size == 1` and
+    `dp_replicate_size > 1` runs as effective DDP instead of leaving its
+    replicas unsynchronized. A mesh that shards (`dp_shard_size > 1`) while
+    `fsdp_enabled=False` is a conflict and is rejected on both the PP and non-PP
+    paths (sharded parameters would otherwise be left unsynchronized).
   Without a pp group (direct `PpPass` use), `fsdp_enabled=True` is rejected.
+- **PP + FSDP mixed precision**: the param/grad cast path still rejects
+  pipeline parallelism (`Graph FSDP mixed precision does not support PP`), so a
+  PP hybrid must use the model dtype rather than a per-parameter `mix_precision`
+  policy. Multi-rank DDP (`dp_mode="ddp"`) keeps parameters whole and has no
+  shard all-gather hooks, so a param/grad cast policy is skipped with a warning;
+  a policy that requests only module I/O casts still applies. Use
+  `dp_shard_size>1` for FSDP mixed precision.
 - **Graph EP topology**: expert parameters require a `MeshContext` whose
   `fsdp_moe_mesh` has an `edp_shard` axis. `edp_replicate>1` is supported: each
   rank shards on `edp_shard` and then all-reduces the local gradient on the
   separate `edp_replicate` group (`fsdp_expert_replicate`); with
   `edp_shard_size == 1` the expert weights stay full and only the replicate
   axis is reduced. Dense `dp_mode="fsdp"` / `"hsdp"` / `"ddp"` may compose with
-  expert EDP, but `fsdp_enabled` must be `True`; PP remains unsupported
-  (`PP=1`). CP is supported: `MeshContext.build_meshs` folds the CP axis into
+  expert EDP with `fsdp_enabled=True`. For PP + EP, enable `pp_enabled`
+  and build the mesh with `MeshContext.build_meshs`. Each stage uses its own
+  EP and EDP groups. For example, eight ranks with `pp_size=2`, `dp_size=4`,
+  `dp_shard_size=4`, `ep_size=2` and `edp_shard_size=2` give each stage
+  four ranks. The regression tests cover GPipe and 1F1B with a single
+  expert copy, two EDP shards or two EDP replicas. Run them with
+  `pytest -q tests/torch/compile/test_ragged_graph_ep.py -k pipeline`.
+  CP is supported: `MeshContext.build_meshs` folds the CP axis into
   the dense `fsdp_shard` and the expert data-parallel domain, and the expert
   gradient normalization divides by `dp_size * cp_size` exactly like eager.
   A missing expert mesh, an unbound expert model, or `fsdp_enabled=False`

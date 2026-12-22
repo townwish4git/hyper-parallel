@@ -18,7 +18,6 @@ import math
 import os
 import unittest
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -29,6 +28,8 @@ import torch
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig, build_pass_config_from_trainer_config
+from hyper_parallel.components.checkpoint.config import CheckpointingConfig
+from hyper_parallel.components.checkpoint.dcp_checkpointer import initialize_optimizer_state
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
@@ -39,6 +40,7 @@ from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.swap_optimizer import is_swap_optimizer
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.compile import _resolve_compile_config
 from hyper_parallel.distributed.mesh import MeshContext
@@ -48,17 +50,16 @@ from hyper_parallel.models._transformers.model_builder import (
 )
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
 from hyper_parallel.models.pipeline import PipelineConfig
-from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import (
     AcceleratorConfig,
     ActivationCheckpointConfig,
     OptimizerConfig,
+    OptimizerSwapConfig,
     Target,
     TrainerConfig,
     TrainingConfig,
 )
-from hyper_parallel.trainer.config.parser import load_training_config
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
 
@@ -183,27 +184,64 @@ class TestGraphModeIntegration(unittest.TestCase):
                 self.assertFalse(chain.parameter_views.bound)
                 self.assertEqual(base.optimizer.optimizer_param_by_model_param, {})
 
-    def test_deferred_graph_optimizer_rejects_swap(self):
-        """Reject swap before creating graph optimizer views, including when restoring."""
+    def test_deferred_graph_optimizer_attaches_swap_once(self) -> None:
+        """Bind before attaching swap, including when checkpoint restore binds first."""
         for is_muon, fp32_main in ((True, False), (False, True), (True, True)):
             for restore in (False, True):
                 with self.subTest(muon=is_muon, fp32_main=fp32_main, restore=restore):
-                    chain = Mock(chained_optimizers=[SimpleNamespace(is_muon=is_muon)])
-                    target = Mock()
-                    target.build.return_value.get_optimizer.return_value = chain
-                    base = BaseTrainer.__new__(BaseTrainer)
-                    base.model = torch.nn.Linear(2, 2)
-                    base.config = SimpleNamespace(
-                        compile=CompileConfig(enabled=True, use_joint_graph=True),
-                        training=TrainingConfig(),
-                        optimizer=SimpleNamespace(
-                            target=target, fp32_main_params=fp32_main, swap=SimpleNamespace(enabled=True),
-                        ),
-                        checkpoint=SimpleNamespace(restore_from="LATEST", restore_optimizer=restore),
-                    )
-                    with self.assertRaisesRegex(ValueError, "optimizer.swap.enabled"):
-                        base._build_optimizer()
-                    chain.defer_parameter_binding.assert_not_called()
+                    self._check_deferred_swap(is_muon, fp32_main, restore)
+
+    def _check_deferred_swap(self, is_muon: bool, fp32_main: bool, restore: bool) -> None:
+        """Exercise real leaf wrappers and preserve scheduler groups and loaded moments."""
+        base = BaseTrainer.__new__(BaseTrainer)
+        base.model = torch.nn.Linear(4, 4).to(torch.bfloat16)
+        leaves = {"adamw": AdamW([base.model.bias] if is_muon else list(base.model.parameters()), lr=0.01)}
+        if is_muon:
+            leaves["muon"] = Muon([base.model.weight], lr=0.01)
+        chain = ChainedOptimizer(base.model, leaves.copy(), flatten=True)
+        target = Mock()
+        target.build.return_value.get_optimizer.return_value = chain
+        base.config = SimpleNamespace(
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
+            training=TrainingConfig(),
+            optimizer=SimpleNamespace(
+                target=target, fp32_main_params=fp32_main, swap=OptimizerSwapConfig(enabled=True),
+            ),
+        )
+        base.graph_compiler = SimpleNamespace(optimizer_parameter_layouts=None)
+        base._loss_denominator = Mock(return_value=1)
+        base.loss_names = []
+        base.clip_grad_norm = Mock(return_value=0.0)
+        base._build_optimizer()
+        groups = base.optimizer.param_groups
+        self.assertFalse(chain.parameter_views.bound)
+        self.assertEqual(chain.optimizers_dict, leaves)
+        if restore:
+            base.optimizer.bind_parameter_layouts(None)
+            self.assertTrue(initialize_optimizer_state(base.optimizer))
+            state = base.optimizer.state_dict()
+            state["state.bias.exp_avg"].fill_(3)
+            base.optimizer.load_state_dict(state)
+            self.assertEqual(chain.optimizers_dict, leaves)
+            groups = base.optimizer.param_groups
+
+        base.prepare_optimizer_step(1.0, {})
+        self.assertTrue(chain.parameter_views.bound)
+        wrapped = list(base.optimizer.chained_optimizers)
+        self.assertEqual(len(wrapped), len(leaves))
+        for (name, original), leaf in zip(leaves.items(), wrapped):
+            self.assertTrue(is_swap_optimizer(leaf))
+            self.assertIs(leaf.optimizer, original)
+            self.assertIs(base.optimizer.optimizers_dict[name], leaf)
+        for before, after in zip(groups, base.optimizer.param_groups):
+            self.assertIs(before, after)
+        bias = chain.optimizer_param_by_model_param[base.model.bias]
+        self.assertEqual(bias.dtype, torch.float32 if fp32_main else torch.bfloat16)
+        if restore:
+            torch.testing.assert_close(leaves["adamw"].state[bias]["exp_avg"], torch.full_like(bias, 3))
+            self.assertEqual(leaves["adamw"].param_groups[0]["step"], 0)
+        base.prepare_optimizer_step(1.0, {})
+        self.assertEqual(base.optimizer.chained_optimizers, wrapped)
 
     def test_basetrainer_graph_train_fn_uses_postforward(self):
         """The graph wrapper should return postforward's (loss, loss_dict)."""
@@ -401,7 +439,7 @@ class TestGraphModeIntegration(unittest.TestCase):
         ) as mock_instantiate:
             sharding_planner, fsdp_manager = instantiate_infrastructure(
                 distributed_setup=distributed_setup,
-                compile_config=CompileConfig(enabled=True, use_joint_graph=True),
+                compile_config={"use_joint_graph": True},
             )
 
         self.assertIsNotNone(sharding_planner)
@@ -432,6 +470,16 @@ class TestGraphModeIntegration(unittest.TestCase):
             mesh_context=distributed_setup.mesh_context,
             fp32_main_params=False,
         )
+
+    def test_resolver_keeps_implicit_compile_for_empty_dict(self):
+        """A direct resolver call with empty options still enables decoder-layer compile."""
+        compile_config, compile_for_execution = _resolve_compile_config(
+            {}, validate_placement=False, fsdp2_manager=None,
+        )
+
+        self.assertTrue(compile_config.enabled)
+        self.assertFalse(compile_config.selects_graph_compiler())
+        self.assertTrue(compile_for_execution)
 
     def test_use_joint_graph_skips_eager_decoder_compile(self):
         """Graph-mode compile selection should not trigger eager layer compile."""
@@ -474,14 +522,8 @@ class TestGraphModeIntegration(unittest.TestCase):
 
         self.assertTrue(config.compile.selects_graph_compiler())
 
-    def test_graph_pipeline_rejects_hf_export_and_fsdp_hybrid(self):
-        """Graph PP cannot export HF weights or combine with FSDP/EDP sharding.
-
-        Both stages own disjoint submodules (the graph pass prunes the live
-        model in place) and the Trainer always attaches an automodel mesh
-        context, so the PP+FSDP hybrid cannot build its (pp, DP) mesh. Reject
-        both at config time instead of failing inside compile/prune.
-        """
+    def test_graph_pipeline_rejects_hf_export_but_allows_fsdp_hybrid(self):
+        """Allow stage-local FSDP and EP while rejecting HF export of a pruned stage."""
         base = {
             "model": Target(
                 _target_=_build_model,
@@ -500,52 +542,37 @@ class TestGraphModeIntegration(unittest.TestCase):
             TrainerConfig(
                 checkpoint=CheckpointingConfig(save_hf_weights=True), **base
             )
-        with self.assertRaisesRegex(ValueError, "FSDP/EDP"):
-            TrainerConfig(
-                fsdp_config=FSDP2Config(dp_shard_size=2), **base
-            )
-
-    def test_pipeline_example_config_drives_graph_pp(self):
-        """The shipped PP example projects its YAML and adapter container.
-
-        The example lives in a namespace subpackage that a wheel or CI test
-        bundle may not ship. Locate it from the package that is actually
-        imported and skip cleanly when the source-only assets are absent,
-        instead of hard-coding a checkout layout.
-        """
-        import importlib  # pylint: disable=C0415
-        import importlib.util  # pylint: disable=C0415
-
-        from hyper_parallel.models.pipeline import (  # pylint: disable=C0415
-            resolve_pipeline_layers_fqn,
+        config = TrainerConfig(
+            fsdp_config=FSDP2Config(dp_shard_size=2), **base
         )
+        self.assertTrue(config.compile.selects_graph_compiler())
+        self.assertEqual(config.fsdp_config.dp_shard_size, 2)
 
-        module_name = "hyper_parallel.compile.examples.pipeline_parallel.model"
-        try:
-            spec = importlib.util.find_spec(module_name)
-        except ImportError:
-            spec = None
-        if spec is None or spec.origin is None:
-            self.skipTest(f"{module_name} is not installed in this environment")
-        config_path = Path(spec.origin).resolve().parent / "config.yaml"
-        if not config_path.is_file():
-            self.skipTest(f"pipeline PP example config is not installed: {config_path}")
-        example_model = importlib.import_module(module_name)
+        ep_base = {**base, "accelerator": AcceleratorConfig(pp_size=2, ep_size=2)}
+        config = TrainerConfig(**ep_base)
+        self.assertEqual(config.accelerator.ep_size, 2)
+        self.assertEqual(config.accelerator.pp_size, 2)
 
-        pass_config = build_pass_config_from_trainer_config(
-            load_training_config(config_path)
+    def test_pipeline_config_drives_graph_pp(self):
+        """Project the explicit virtual pipeline layout into graph passes."""
+        config = TrainerConfig(
+            model=Target(_target_=_build_model, target_path=f"{__name__}._build_model", width=16),
+            optimizer=OptimizerConfig(
+                target=Target(_target_=_build_optimizer, target_path=f"{__name__}._build_optimizer"),
+            ),
+            accelerator=AcceleratorConfig(pp_size=2),
+            pipeline=PipelineConfig(
+                schedule="interleaved_1f1b", virtual_stages_per_rank=2, split_points=[1, 2, 3],
+            ),
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
         )
+        pass_config = build_pass_config_from_trainer_config(config)
         self.assertTrue(pass_config.pp_enabled)
         self.assertEqual(pass_config.pp_degree, 2)
         self.assertEqual(pass_config.pp_chunks, 2)
         self.assertEqual(pass_config.pp_split_points, [1, 2, 3])
         self.assertEqual(pass_config.pp_schedule, "interleaved_1f1b")
         self.assertFalse(pass_config.fsdp_enabled)
-
-        model = example_model.PPDemoModel(
-            example_model.PPDemoConfig(vocab_size=8, dim=4, hidden_dim=8, num_layers=4)
-        )
-        self.assertEqual(resolve_pipeline_layers_fqn(model), "layers")
 
     def test_graph_mode_pipeline_schedule_selection(self):
         """Graph mode accepts gpipe/1f1b/interleaved and rejects mpipe."""

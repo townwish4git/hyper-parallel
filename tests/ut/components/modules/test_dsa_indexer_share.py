@@ -31,6 +31,7 @@ from hyper_parallel.components.modules import DeepseekSparseAttention
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule, CPSparseAttentionSequenceMetadata, _gather_key_banks,
 )
+from hyper_parallel.components.ops import ops
 from hyper_parallel.models.module_build import prepare_model_components
 
 
@@ -62,10 +63,10 @@ def sparse(query, key, qrope, krope, indices, scale, *_args, **_kwargs):
     return output, scores.amax(-1).detach(), torch.ones_like(scores[..., 0]).detach()
 
 
-def dense(module, query, key, value, lengths, *, need_stats):
+def dense(query, key, value, *lengths, scale, need_stats):
     """Dense CPU kernel boundary with real Q/K/V projections."""
     del lengths
-    scores = torch.einsum("bqhd,bkhd->bhqk", query, key) * module.scaling
+    scores = torch.einsum("bqhd,bkhd->bhqk", query, key) * scale
     output = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), value)
     if not need_stats:
         return output, None, None
@@ -77,9 +78,11 @@ def sparse_loss(query, key, weights, *args, **_kwargs):
     return args[-1] * (1 + args[0].square().mean()) * sum(t.square().mean() for t in (query, key, weights))
 
 
-def dense_loss(query, key, weights, *args, loss_coefficient, **_kwargs):
+def dense_loss(query, key, weights, *args, loss_coeff, **_kwargs):
     """The same known objective for dense warm-up."""
-    return loss_coefficient * (1 + args[0].square().mean()) * sum(
+    if _kwargs["student_lse"] is not None:
+        _kwargs["student_lse"](query, key, weights, *args[-2:])
+    return loss_coeff * (1 + args[0].square().mean()) * sum(
         tensor.square().mean() for tensor in (query, key, weights)
     )
 
@@ -88,22 +91,18 @@ def dense_loss(query, key, weights, *args, loss_coefficient, **_kwargs):
 def kernels():
     """Mock only unavailable accelerator kernels, retaining projections/autograd."""
     with ExitStack() as stack:
-        index = stack.enter_context(patch.object(impl, "dsa_indexer", side_effect=select))
-        attention = stack.enter_context(patch.object(impl, "dsa_sparse_attention", side_effect=sparse))
-        loss = stack.enter_context(patch.object(impl, "dsa_kl_loss", side_effect=sparse_loss))
-        flash = stack.enter_context(patch.object(impl, "_dense_flash_attention", side_effect=dense))
-        stack.enter_context(patch("hyper_parallel.components.functional.dsa_dense.dsa_dense_indexer_lse",
-                                  return_value=(torch.zeros(1), torch.ones(1))))
-        dense_kl = stack.enter_context(patch(
-            "hyper_parallel.components.functional.dsa_dense.dsa_dense_indexer_kl_loss", side_effect=dense_loss,
-        ))
+        index = stack.enter_context(patch.object(impl, "dsa_indexer_packed", side_effect=select))
+        attention = stack.enter_context(patch.object(impl, "deepseek_sparse_attention_absorbed", side_effect=sparse))
+        loss = stack.enter_context(patch.object(impl, "dsa_indexer_kl_packed", side_effect=sparse_loss))
+        flash = stack.enter_context(patch.object(impl, "multi_latent_attention_with_stats", side_effect=dense))
+        dense_kl = stack.enter_context(patch.object(impl, "dsa_indexer_kl_dense", side_effect=dense_loss))
         yield index, attention, flash, loss, dense_kl
 
 
 class Stack(nn.Module):
     """Native kwargs loop matching the HF model's sharing transport."""
 
-    def __init__(self, *, mode="served", warmup=False, recompute=False, roles=None):
+    def __init__(self, *, mode="served", warmup=False, recompute=False, reentrant=False, roles=None):
         super().__init__()
         options = {} if roles is None else {"dsa_indexer_types": roles, "num_hidden_layers": len(roles)}
         model_config = config(dsa_index_share_loss=mode, dsa_dense_warm_up=warmup, **options)
@@ -112,6 +111,7 @@ class Stack(nn.Module):
             for i in range(model_config.num_hidden_layers)
         ])
         self.recompute = recompute
+        self.reentrant = reentrant
 
     def forward(self, hidden, **kwargs):
         """Pass each layer the immutable result of the preceding layer."""
@@ -119,7 +119,7 @@ class Stack(nn.Module):
         for layer in self.layers:
             layer_kwargs = {**kwargs, "index_state": index_state}
             if self.recompute:
-                result = checkpoint(layer, hidden, use_reentrant=False, **layer_kwargs)
+                result = checkpoint(layer, hidden, use_reentrant=self.reentrant, **layer_kwargs)
             else:
                 result = layer(hidden, **layer_kwargs)
             attention, _, index_state = result
@@ -135,6 +135,37 @@ class TestIndexerShare(unittest.TestCase):
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
         torch.manual_seed(42)
+
+    def test_native_packed_backends(self) -> None:
+        """Real packed kernels preserve the shared student gradients under recomputation."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        for warmup in (False, True):
+            with self.subTest(warmup=warmup):
+                expected = {("attention", "mla_with_stats", "native"),
+                            ("dsa_indexer_kl", "packed_dense_teacher", "native")} if warmup else {
+                    ("dsa_indexer", "packed_causal_topk", "native"),
+                    ("deepseek_sparse_attention", "absorbed_with_stats", "native"),
+                    ("dsa_indexer_kl", "packed_sparse_teacher", "native"),
+                }
+                reference = Stack(warmup=warmup)
+                candidate = Stack(warmup=warmup, recompute=True)
+                candidate.load_state_dict(reference.state_dict(), strict=True)
+                inputs = torch.randn(1, 4, 16)
+                outputs = []
+                for model, selections in ((reference, {key: "native" for key, _, _ in expected}), (candidate, {})):
+                    ops.set_backends(selections)
+                    value = inputs.clone().requires_grad_()
+                    result = model(value, actual_seq_len=[2, 4])
+                    result.square().mean().backward()
+                    hits = {(key, variant, "sdpa" if key == "attention" and not selections else backend)
+                            for key, variant, backend in expected}
+                    self.assertTrue(hits.issubset(ops.used_backends()), ops.used_backends())
+                    gradients = {name: param.grad for name, param in model.named_parameters()}
+                    self.assertTrue(any(grad is not None and grad.count_nonzero() for name, grad in gradients.items()
+                                        if "indexer" in name))
+                    torch.optim.SGD(model.parameters(), lr=.01, foreach=False).step()
+                    outputs.append((result, value.grad, gradients, model.state_dict()))
+                torch.testing.assert_close(*outputs)
 
     def test_config_resolves_leaders_and_short_group(self) -> None:
         """Cover periodic configuration, its aliases, and explicit role precedence."""
@@ -230,11 +261,11 @@ class TestIndexerShare(unittest.TestCase):
     def test_checkpoint_replays_interleaved_forwards(self) -> None:
         """Compare forward values and all gradients across groups and pending micro-batches."""
         roles = ["full", "shared", "full", "shared", "shared"]
-        for mode in ("leader", "served"):
+        for mode, reentrant in (("leader", False), ("served", False), ("served", True)):
             for warmup in (False, True):
-                with self.subTest(mode=mode, warmup=warmup), kernels():
+                with self.subTest(mode=mode, warmup=warmup, reentrant=reentrant), kernels():
                     baseline = Stack(roles=roles, mode=mode, warmup=warmup)
-                    candidate = Stack(roles=roles, mode=mode, warmup=warmup, recompute=True)
+                    candidate = Stack(roles=roles, mode=mode, warmup=warmup, recompute=True, reentrant=reentrant)
                     candidate.load_state_dict(baseline.state_dict())
                     inputs = [torch.randn(1, 4, 16, requires_grad=True) for _ in range(2)]
                     replay_inputs = [value.detach().clone().requires_grad_() for value in inputs]
@@ -248,6 +279,23 @@ class TestIndexerShare(unittest.TestCase):
                         torch.testing.assert_close(left.grad, right.grad)
                     for left, right in zip(baseline.parameters(), candidate.parameters()):
                         torch.testing.assert_close(left.grad, right.grad)
+
+    def test_indexer_exclusion_is_scoped_to_each_checkpoint(self) -> None:
+        """Two pending batches need two selections, and both still train the Indexer."""
+        for warmup in (False, True):
+            with self.subTest(warmup=warmup), kernels() as (index, _, _, _, _):
+                layer = DeepseekSparseAttention(
+                    config=config(dsa_dense_warm_up=warmup), layer_idx=0, exclude_indexer_recompute=True,
+                )
+                inputs = [torch.randn(1, 4, 16, requires_grad=True) for _ in range(2)]
+                with patch("hyper_parallel.components.ops.impl.dsa._dsa_dense.dsa_dense_indexer_lse",
+                           return_value=(torch.zeros(1), torch.ones(1))) as stats:
+                    outputs = [checkpoint(layer, value, use_reentrant=False)[0] for value in inputs]
+                    sum(output.square().mean() for output in outputs).backward()
+                self.assertEqual(index.call_count, 0 if warmup else 2)
+                self.assertEqual(stats.call_count, 2 if warmup else 0)
+                self.assertIsNotNone(layer.indexer.wq_b.weight.grad)
+                self.assertIsNotNone(layer.indexer.wk.weight.grad)
 
     def test_shared_rejects_missing_state_and_stage_mismatch(self) -> None:
         """Catch absent producer state and mixed sparse/dense execution."""
@@ -302,3 +350,30 @@ class TestIndexerShare(unittest.TestCase):
                     (attention[1].sum() + attention[3].sum()).backward()
                     self.assertIsNotNone(tensors[4].grad)
                     self.assertIsNotNone(tensors[6].grad)
+
+    def test_planned_cp_shared_skips_indexer_exchange(self) -> None:
+        """Prepared CP routes still exchange only main banks for a Shared layer."""
+        module = CPDeepseekSparseAttentionModule(
+            config=config(), layer_idx=1, kv_cp_size=2, cp_comm_overlap=True,
+            main_kv_comm="all_to_all_v", index_k_comm="all_to_all_v",
+            indexer_load_balance="greedy", indexer_balance_block_size=4,
+        )
+        metadata = CPSparseAttentionSequenceMetadata(
+            4, torch.tensor([4]), torch.tensor([4]), batch_plan=object(),
+        )
+        hidden = torch.randn(1, 4, 16, requires_grad=True)
+        inputs = module.prepare_attention_inputs(hidden, None, metadata, use_dense=False)
+        self.assertEqual(inputs.index_states, ())
+        main = (inputs.attention_states[1], inputs.attention_states[3])
+        pending = SimpleNamespace(wait=lambda: main)
+        with patch.object(module, "_launch_main_banks", return_value=pending) as launch_main, \
+                patch.object(module, "_launch_worker_inputs") as launch_worker, \
+                patch.object(module, "_launch_index_bank") as launch_index:
+            ready = module.exchange_attention(inputs)
+        launch_main.assert_called_once()
+        launch_worker.assert_not_called()
+        launch_index.assert_not_called()
+        self.assertEqual(ready.index_states, ())
+        (ready.attention_states[1].sum() + ready.attention_states[3].sum()).backward()
+        self.assertIsNotNone(module.linear_qkv.weight.grad)
+        self.assertIsNone(module.indexer)

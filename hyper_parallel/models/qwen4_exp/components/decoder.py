@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen4 decoder components with contiguous CP intervals and routed experts."""
+"""Qwen4 decoder components with contiguous CP intervals and routed experts.
+
+Upstream: https://github.com/huggingface/transformers/blob/v5.24.1/src/transformers/models/
+qwen4_exp/modeling_qwen4_exp.py
+Reference Transformers: 5.24.1 (checkpoint/precision); repository compatibility: 5.19.0.
+"""
 
 from __future__ import annotations
 

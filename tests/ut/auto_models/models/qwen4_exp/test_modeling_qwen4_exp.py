@@ -48,7 +48,8 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.mesh import MeshContext
-from hyper_parallel.models import HyperAutoModelForImageTextToText, qwen4_exp
+from hyper_parallel.models import HyperAutoModelForImageTextToText
+from hyper_parallel.models.qwen4_exp import modeling_qwen4_exp as qwen4_exp
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.module_build import model_weight_mapping
 from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
@@ -340,6 +341,27 @@ class TestDirectModel(unittest.TestCase):
             restored = HFModel.from_pretrained(directory, local_files_only=True)
             expected = convert_gdn_state(model.state_dict(), model.config.text_config, to_hf=True)
             torch.testing.assert_close(restored.state_dict(), expected, atol=0, rtol=0)
+
+    def test_force_hf_returns_native_model(self) -> None:
+        """The checkpoint loader can select the original Transformers implementation."""
+        config = tiny_config()
+        with TemporaryDirectory() as directory:
+            hf.Qwen4ExpForConditionalGeneration(config).save_pretrained(directory)
+            model = qwen4_exp.load_model(
+                directory, force_hf=True, model_init_dtype="float32", local_files_only=True
+            )
+            self.assertIs(type(model), hf.Qwen4ExpForConditionalGeneration)
+
+    def test_load_model_uses_local_checkpoint(self) -> None:
+        """A saved local checkpoint loads through the optimized model entry point."""
+        config = tiny_config()
+        with TemporaryDirectory() as directory:
+            hf.Qwen4ExpForConditionalGeneration(config).save_pretrained(directory)
+            model = qwen4_exp.load_model(directory, model_init_dtype="float32", local_files_only=True)
+            self.assertIs(type(model), Qwen4ExpForConditionalGeneration)
+            expected = convert_gdn_state(model.state_dict(), config.text_config, to_hf=True)
+            reference = HFModel.from_pretrained(directory, local_files_only=True)
+            torch.testing.assert_close(expected, reference.state_dict(), atol=0, rtol=0)
 
     def test_cached_inference_is_explicitly_rejected(self) -> None:
         """Training components must not silently return incorrect cached decoding."""

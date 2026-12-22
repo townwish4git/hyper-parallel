@@ -12,23 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""qwen4_exp model integration package."""
-# pylint: disable=undefined-all-variable
+"""Qwen4 Exp multimodal model integration package."""
 
-from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "Qwen4ExpForCausalLM",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpModel",
-    "Qwen4ExpPreTrainedModel",
-    "Qwen4ExpTextModel",
-    "Qwen4ExpVisionModel",
-]
+__all__ = ["get_adapter_spec"]
 
 
-def __getattr__(name: str) -> type:
-    """Keep registration usable without importing the optional HF architecture."""
-    if name not in __all__:
-        raise AttributeError(name)
-    return getattr(import_module(".modeling_qwen4_exp", __name__), name)
+def get_adapter_spec() -> Any:
+    """Return the Qwen4 Exp multimodal adapter specification."""
+    from hyper_parallel.models.registry import get_model_adapter  # pylint: disable=C0415
+    return get_model_adapter("qwen4_exp")

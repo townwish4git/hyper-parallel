@@ -9,16 +9,18 @@ Qwen4 Exp 的多模态训练使用 [VLM Trainer 入口](../../../scripts/train_v
 | `--distributed`       | [训练配置](recipe/qwen4_exp.yaml)        |   4 |    4 |   2048 |
 
 配方默认 `micro_batch_size=1`、`max_steps=100`，从本地 `model.config_path` 读取配置并随机初始化
-权重；`model.mtp_loss_weight=0.1`，设为 `0.0` 可关闭 MTP。默认四卡拓扑为 FSDP4 + CP2 + EP2。
-启动脚本读取 `QWEN4_EXP_MODEL_DIR`（兼容 `MODEL_DIR`）和 `QWEN4_EXP_DATA`（兼容 `DATA`），也支持
-在命令行末尾用 `--field=value` 覆盖配置。
+权重；设置 `model.pretrained_model_name_or_path` 可加载已有 HF checkpoint。`model.mtp_loss_weight=0.1`，
+设为 `0.0` 可关闭 MTP。默认四卡拓扑为 FSDP4 + CP2 + EP2。启动脚本读取
+`QWEN4_EXP_MODEL_DIR`（兼容 `MODEL_DIR`）、`QWEN4_EXP_WEIGHTS` 和 `QWEN4_EXP_DATA`（兼容 `DATA`），
+也支持在命令行末尾用 `--field=value` 覆盖配置。需要原生 Transformers 基线时可调用
+`load_model(..., force_hf=True)`。
 
 ## 1. 目录结构
 
 ```text
 hyper_parallel/models/qwen4_exp/
 ├── README.md                          # 训练指南
-├── __init__.py                        # 懒加载导出 Qwen4Exp 公共模型类
+├── __init__.py                        # 仅暴露 get_adapter_spec() 注册入口
 ├── modeling_qwen4_exp.py              # 组装视觉塔、文本解码器、输出头和可选 MTP
 ├── qwen4_exp_spec.py                  # 模型注册，声明布局、物化和验证入口
 ├── components/
@@ -34,20 +36,14 @@ hyper_parallel/models/qwen4_exp/
 ├── recipe/
 │   ├── qwen4_exp.yaml                 # 四卡 FSDP4 + CP2 + EP2 训练配方
 │   └── run.sh                         # 单卡/四卡启动脚本
-├── validation/
-│   ├── __init__.py
-│   ├── validation.py                  # 与 HF 参考模型做结构、模块和梯度对照
-│   ├── validation.yaml                # 离线结构与模块对照清单
-│   └── config_precision.json          # 8 层裁剪配置
-└── precision/
-    ├── README.md                      # 精度验证说明与结果
-    ├── coco_steps.csv                 # 500 步逐步对照数据
-    ├── synthetic_steps.csv            # 100 步逐步对照数据
-    └── tools/
-        ├── run_precision.py           # 四条训练曲线脚本
-        ├── compare_precision.py       # 逐步误差比较脚本
-        └── prepare_coco.py            # COCO128 图文数据预处理
+└── validation/
+    ├── __init__.py
+    ├── validation.py                  # 与 HF 参考模型做结构、模块和梯度对照
+    ├── validation.yaml                # 离线结构与模块对照清单
+    └── config_precision.json          # 8 层裁剪配置
 ```
+
+精度开发验证脚本和逐步 CSV 作为本地开发验证内容保存在开发工作区，不随代码库提交。
 
 模型直接由公共模块族构造，不依赖 Codegen
 生成物；本目录不提交 `generated/`。如需查看导出源码或差异，可按
@@ -127,8 +123,9 @@ Trainer 根据 `accelerator` / `fsdp_config` 建立拓扑并切分参数。
 
 ### 模型来源
 
-当前模型目录通过本地 `config_path` 读取配置并随机初始化权重，适合从头训练；模型类也支持按
-HF 格式保存和重载。`MODEL_DIR` 需包含 `config.json`、processor、分词器和聊天模板：
+当前模型目录通过本地 `config_path` 读取配置并随机初始化权重，适合从头训练；已有 HF 格式权重可
+通过 `model.pretrained_model_name_or_path`（或 `load_model`）加载，模型类也支持按 HF 格式保存和
+重载。`MODEL_DIR` 需包含 `config.json`、processor、分词器和聊天模板：
 
 ```text
 $MODEL_DIR/
@@ -163,7 +160,9 @@ $MODEL_DIR/
 
 ## 4. 快速开始
 
-所有命令从仓库根目录运行。脚本和配方默认从本地 HF 配置随机初始化权重。
+所有命令从仓库根目录运行。脚本和配方默认从本地 HF 配置随机初始化权重；设置
+`QWEN4_EXP_WEIGHTS` 可从本地 HF checkpoint 加载权重。需要原生 Transformers 基线时可调用
+`load_model(..., force_hf=True)`。
 
 ### 单卡
 
@@ -176,6 +175,21 @@ bash hyper_parallel/models/qwen4_exp/recipe/run.sh --single
 
 快速检查一步训练可追加 `--training.max_steps=1`。`--single` 启动 1 个训练进程，并把 CP、EP、
 FSDP 分片度覆盖为 1；`NPROC_PER_NODE` 可覆盖进程数。
+
+从本地 HF checkpoint 加载权重：
+
+```bash
+export QWEN4_EXP_WEIGHTS=/path/to/qwen4_exp_hf_checkpoint
+bash hyper_parallel/models/qwen4_exp/recipe/run.sh --single
+```
+
+原生 Transformers 基线可通过模型入口 `load_model(..., force_hf=True)` 构造：
+
+```python
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import load_model
+
+model = load_model("/path/to/qwen4_exp_hf_checkpoint", force_hf=True)
+```
 
 ### 直接使用 YAML
 
@@ -190,7 +204,8 @@ python -m torch.distributed.run --standalone --nproc-per-node=4 --module scripts
 ```
 
 调整 CP/EP/FSDP 时同步覆盖 `--accelerator.cp_size`、`--accelerator.ep_size`、
-`--fsdp_config.dp_shard_size`、`--fsdp_config.edp_shard_size`。
+`--fsdp_config.dp_shard_size`、`--fsdp_config.edp_shard_size`。追加
+`--model.pretrained_model_name_or_path="$QWEN4_EXP_MODEL_DIR"` 可从本地 HF checkpoint 加载权重。
 
 ### 单机四卡
 
@@ -262,9 +277,7 @@ done
 | FSDP4 → FSDP4+CP2+EP2   | 0.00507450 | 0.062624% | 0 / 0 |
 
 改完代码结构后另做了 3 步回归与四卡 Trainer 短测，均通过。完整数据构造、合成数据 100 步结果、
-复现命令、CSV 字段和适用范围见 [precision/README.md](precision/README.md)；逐步原始数据保存在
-[precision/coco\_steps.csv](precision/coco_steps.csv) 和
-[precision/synthetic\_steps.csv](precision/synthetic_steps.csv)。
+复现命令、CSV 字段和适用范围见开发验证工作区中的精度验证文档（不随代码库提交）。
 
 ### 性能、续训和确定性
 
@@ -283,7 +296,7 @@ done
 - 当前沿用 GDN eager 后端，融合后端的精度和性能需单独验证。
 - 精度结果只覆盖裁剪模型的直接训练循环，不能直接外推到完整权重、完整 Trainer 或大词表模型；
   逐 step 最大误差口径与 qwen3 的平均 MAE/MRE 不同。
-- 未验证项：完整预训练权重加载与训练、多卡断点续训、两次同配置确定性复跑、稳态性能和显存。
+- 未验证项：完整权重上的精度与性能验证、多卡断点续训、两次同配置确定性复跑、稳态性能和显存。
 
 遇到启动问题时，先检查可见卡数、模型目录和 processor 文件、数据 JSONL、序列长度与 CP 度数的
 整除关系。常见问题见 [HyperParallel FAQ](../../../docs/faq.zh.md)。

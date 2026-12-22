@@ -19,6 +19,7 @@ from importlib.resources import files
 from types import SimpleNamespace
 
 from hyper_parallel.models.module_build import resolve_effective_model_spec
+from hyper_parallel.models.qwen4_exp import get_adapter_spec
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.models.registry import family_dir_for_model_type, get_model_adapter
 from hyper_parallel.tools.model_integration.manifest import load_manifest
@@ -33,6 +34,7 @@ class TestRegistration(unittest.TestCase):
         Expectation: The old text-only family retains its registration and directory.
         """
         text = get_model_adapter("Qwen4ExpForCausalLM")
+        self.assertIs(get_adapter_spec(), MODEL_SPEC)
         self.assertIs(get_model_adapter("qwen4_exp"), MODEL_SPEC)
         self.assertIs(get_model_adapter("Qwen4ExpForConditionalGeneration"), MODEL_SPEC)
         self.assertEqual(family_dir_for_model_type(MODEL_SPEC.model_type), "qwen4_exp")

@@ -27,11 +27,15 @@ export HCCL_DETERMINISTIC="${HCCL_DETERMINISTIC:-true}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 model_dir="${QWEN4_EXP_MODEL_DIR:-${MODEL_DIR:-}}"
+weights_path="${QWEN4_EXP_WEIGHTS:-}"
 data_path="${QWEN4_EXP_DATA:-${DATA:-}}"
 overrides=()
 if [[ -n "$model_dir" ]]; then
     overrides+=(--model.config_path="$model_dir"
                 --dataset.model_assets.pretrained_model_name_or_path="$model_dir")
+fi
+if [[ -n "$weights_path" ]]; then
+    overrides+=(--model.pretrained_model_name_or_path="$weights_path")
 fi
 if [[ -n "$data_path" ]]; then
     overrides+=(--dataset.data_path="$data_path")

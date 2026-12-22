@@ -24,7 +24,7 @@ from hyper_parallel.components.modules.module_family import (
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.materialization import register_rebuildable_buffer
-from hyper_parallel.models.registry import register_custom_model
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 from hyper_parallel.models.validation_spec import ModelValidationSpec
 
 from .components.layout import native_parallel
@@ -42,7 +42,7 @@ def _materialization(model: nn.Module) -> None:
     """Restore deterministic rotary buffers without touching persistent n-gram state."""
     # Registry construction attaches the mesh after the HF constructor returns.
     text = model.model.language_model
-    if text.cp is None:
+    if hasattr(text, "cp") and text.cp is None:
         text.cp = sequence_context(getattr(model, "_hp_module_build_context", None))
         if hasattr(model, "mtp"):
             model.mtp.cp = text.cp
@@ -75,5 +75,8 @@ MODEL_SPEC = ModelAdapterSpec(
     materialization=_materialization,
     validation=_validation,
 )
+register_model_adapter(MODEL_SPEC)
 register_custom_model(MODEL_SPEC.architecture, "hyper_parallel.models.qwen4_exp.modeling_qwen4_exp",
                       MODEL_SPEC.architecture)
+
+__all__ = ["MODEL_SPEC"]

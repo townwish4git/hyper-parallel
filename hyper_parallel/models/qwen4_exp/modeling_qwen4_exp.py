@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Parallel Qwen4 Exp training with Transformers-compatible public interfaces."""
+"""Parallel Qwen4 Exp training with Transformers-compatible public interfaces.
+
+Upstream: https://github.com/huggingface/transformers/blob/v5.24.1/src/transformers/models/
+qwen4_exp/modeling_qwen4_exp.py
+Reference Transformers: 5.24.1 (checkpoint/precision); repository compatibility: 5.19.0.
+"""
 
 from __future__ import annotations
 
@@ -43,6 +48,15 @@ from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
 from .components.mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
 from .components.sequence import gather_optional_outputs, local_slice, sequence_context
 from .components.vision import Qwen4ExpVisionPatchEmbed
+
+__all__ = [
+    "Qwen4ExpVisionModel",
+    "Qwen4ExpTextModel",
+    "Qwen4ExpModel",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpPreTrainedModel",
+]
 
 
 class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
@@ -285,14 +299,55 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCo
         return result
 
 
-def build_model(config_path: str, mtp_loss_weight: float = 0.0, **kwargs: Any) -> Qwen4ExpForConditionalGeneration:
-    """Build the training model from a local HF configuration and the Trainer job mesh.
+def load_model(
+    pretrained_model_name_or_path: str,
+    *,
+    force_hf: bool = False,
+    mtp_loss_weight: float = 0.0,
+    **kwargs: Any,
+) -> nn.Module:
+    """Build the optimized or native Qwen4 Exp through the shared checkpoint loader.
 
     Args:
-        config_path: Local HF configuration file or directory.
+        pretrained_model_name_or_path: Local HF checkpoint directory or model identifier.
+        force_hf: Select the original Transformers Qwen4 Exp implementation.
+        mtp_loss_weight: Optional draft objective weight for the local implementation.
+        **kwargs: Trainer-supplied topology, precision, and model build options.
+    """
+    config_overrides = dict(kwargs.pop("config_overrides", None) or {})
+    config_overrides.setdefault("hp_mtp_loss_weight", mtp_loss_weight)
+    return HyperAutoModelForImageTextToText.from_pretrained(
+        pretrained_model_name_or_path,
+        force_hf=force_hf,
+        model_factory=None if force_hf else Qwen4ExpForConditionalGeneration,
+        config_overrides=config_overrides,
+        **kwargs,
+    )
+
+
+def build_model(
+    config_path: str | None = None,
+    mtp_loss_weight: float = 0.0,
+    *,
+    pretrained_model_name_or_path: str | None = None,
+    **kwargs: Any,
+) -> nn.Module:
+    """Build the training model from a local HF configuration or checkpoint.
+
+    Args:
+        config_path: Local HF configuration file or directory for random initialization.
         mtp_loss_weight: Optional draft objective weight.
+        pretrained_model_name_or_path: Local checkpoint directory to load instead of random initialization.
         **kwargs: HyperAutoModel initialization and distributed settings.
     """
+    if pretrained_model_name_or_path is not None:
+        return load_model(
+            pretrained_model_name_or_path,
+            mtp_loss_weight=mtp_loss_weight,
+            **kwargs,
+        )
+    if config_path is None:
+        raise ValueError("build_model requires config_path or pretrained_model_name_or_path")
     config = hf.Qwen4ExpConfig.from_pretrained(config_path, local_files_only=True)
     config.hp_mtp_loss_weight = mtp_loss_weight
     config.text_config.use_cache = False

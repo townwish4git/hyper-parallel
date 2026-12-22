@@ -221,7 +221,9 @@ def _observe_plan(
         session.mark_not_required("device_mesh_unavailable")
         return
     if (is_hf_model and not model_sharding_requested
-            and not model_builder._has_module_owned_layouts(model)):  # pylint: disable=protected-access
+            and not model_builder._has_module_owned_layouts(  # pylint: disable=protected-access
+                model, is_hf_model=is_hf_model
+            )):
         if session.has_replacement_applications:
             session.observe_plan(None, None, mesh)
         else:

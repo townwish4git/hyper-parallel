@@ -203,6 +203,9 @@ from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import load_model
 model = load_model("/path/to/qwen4_exp_hf_checkpoint", force_hf=True)
 ```
 
+`force_hf=True` 用于原生 Transformers 单卡基线：该路径不会应用 HyperParallel 模型族的分片与并行协议；
+多卡并行训练请使用默认高性能实现。
+
 ### 直接使用 YAML
 
 不使用 `run.sh` 时，可以把配方直接交给 `scripts/train_vl.py`；八卡示例为：

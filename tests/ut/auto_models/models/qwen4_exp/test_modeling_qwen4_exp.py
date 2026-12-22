@@ -20,6 +20,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -50,6 +51,7 @@ from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelC
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 from hyper_parallel.models.qwen4_exp import modeling_qwen4_exp as qwen4_exp
+from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.module_build import model_weight_mapping
 from hyper_parallel.models.qwen4_exp.checkpoint_mapping import convert_gdn_state
@@ -385,6 +387,26 @@ class TestDirectModel(unittest.TestCase):
             model = qwen4_exp.load_model(
                 directory, force_hf=True, model_init_dtype="float32", local_files_only=True
             )
+            self.assertIs(type(model), hf.Qwen4ExpForConditionalGeneration)
+
+    def test_force_hf_skips_sharding_planner_with_device_mesh(self) -> None:
+        """Native HF single-card builds must not run family sharding protocols."""
+        config = tiny_config()
+        with TemporaryDirectory() as directory:
+            hf.Qwen4ExpForConditionalGeneration(config).save_pretrained(directory)
+            setup = DistributedSetup(mesh_context=MeshContext(device_mesh=object()))
+            with patch.object(
+                model_builder.ShardingPlanner,
+                "plan",
+                side_effect=AssertionError("native HF single-card must skip the sharding planner"),
+            ):
+                model = qwen4_exp.load_model(
+                    directory,
+                    force_hf=True,
+                    model_init_dtype="float32",
+                    distributed_setup=setup,
+                    local_files_only=True,
+                )
             self.assertIs(type(model), hf.Qwen4ExpForConditionalGeneration)
 
     def test_load_model_uses_local_checkpoint(self) -> None:

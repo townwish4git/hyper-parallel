@@ -521,7 +521,8 @@ def load_model(
         pretrained_model_name_or_path: Local HF checkpoint directory or model identifier.
         config_path: Local HF config file or directory for config-based initialization.
         config: Optional nested text_config/vision_config overrides for config-based initialization.
-        force_hf: Select the original Transformers Qwen4 Exp implementation.
+        force_hf: Select the original Transformers Qwen4 Exp implementation for a
+            single-card baseline; HyperParallel family sharding protocols are not applied.
         mtp_loss_weight: Optional draft objective weight for the local implementation.
         **kwargs: Trainer-supplied topology, precision, and model build options.
     """

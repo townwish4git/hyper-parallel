@@ -47,13 +47,14 @@ from hyper_parallel.trainer.runtime.distributed import (
 )
 from hyper_parallel.trainer.runtime.random import enable_high_precision_for_bf16
 
-HERE = Path(__file__).resolve().parent
-RECIPE = HERE / "train.yaml"
+MODEL_DIR = Path(__file__).resolve().parents[2]
+RECIPE = MODEL_DIR / "recipe" / "qwen4_exp.yaml"
+CONFIG = MODEL_DIR / "validation" / "config_precision.json"
 TOPOLOGIES = {"hf": (1, 1, 1), "hp": (1, 1, 1), "fsdp": (4, 1, 1), "hybrid": (4, 2, 2)}
 
 
 def _config():
-    config = hf.Qwen4ExpConfig.from_json_file(str(HERE / "config_precision.json"))
+    config = hf.Qwen4ExpConfig.from_json_file(str(CONFIG))
     config.text_config.dtype = config.vision_config.dtype = "float32"
     config._attn_implementation = "sdpa"
     config._experts_implementation = "eager"
@@ -140,7 +141,7 @@ def _build(case, state):
         model = hf.Qwen4ExpForConditionalGeneration(_config()).to("npu")
     else:
         model = build_model(
-            str(HERE / "config_precision.json"),
+            str(CONFIG),
             model_init_dtype="float32",
             distributed_setup=setup,
             attn_implementation="sdpa",

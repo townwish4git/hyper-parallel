@@ -49,7 +49,7 @@ def _setup(cp: int, ep: int, device: str, *, dense: bool = False) -> Distributed
     if not dense:
         mesh.build_meshs(device, world)
     setup = DistributedSetup() if dense else DistributedSetup(mesh_context=mesh)
-    recipe = load_training_config(Path("hyper_parallel/models/qwen4_exp/recipes/train.yaml"))
+    recipe = load_training_config(Path("hyper_parallel/models/qwen4_exp/recipe/qwen4_exp.yaml"))
     normalize_distributed_setup_overrides(setup, recipe)
     return setup
 

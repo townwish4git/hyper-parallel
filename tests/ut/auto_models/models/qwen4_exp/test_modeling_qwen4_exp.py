@@ -67,10 +67,8 @@ from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
 )
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
-from hyper_parallel.models.qwen4_exp.validation import (
-    _ReferenceDraft,
-    build_validation_model,
-)
+from hyper_parallel.models.qwen4_exp.validation import build_validation_model
+from hyper_parallel.models.qwen4_exp.validation.validation import _ReferenceDraft
 from hyper_parallel.trainer.config.parser import load_training_config
 
 _CONFIG = Path(__file__).with_name("tiny_config.json")
@@ -168,7 +166,7 @@ class TestDirectModel(unittest.TestCase):
 
     def test_recipe_online_batch(self) -> None:
         """Keep media, positions and unshifted labels global before CP slices the fused embeddings."""
-        config = load_training_config(Path(qwen4_exp.__file__).parent / "recipes" / "train.yaml")
+        config = load_training_config(Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml")
         self.assertFalse(config.plan_overrides)
         self.assertGreater(config.training.epochs * config.training.max_steps, 0)
         target = config.dataloader.get_batch
@@ -191,7 +189,7 @@ class TestDirectModel(unittest.TestCase):
 
     def test_recipe_materialization(self) -> None:
         """Rebuild the recipe on meta twice and catch uninitialized router or draft weights."""
-        recipe = Path(qwen4_exp.__file__).parent / "recipes" / "train.yaml"
+        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
         with TemporaryDirectory() as directory:
             tiny_config().save_pretrained(directory)
             first = build_validation_model(directory, str(recipe))

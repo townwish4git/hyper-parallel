@@ -9,7 +9,7 @@ reference:
   source_path: config_precision.json
 launcher:
   module: scripts.train_vl
-  config: train.yaml
+  config: ../recipe/qwen4_exp.yaml
 acceptance:
   parameters: {atol: 0.00004, rtol: 0.0005}
 output_dir: ../../../../output/qwen4_exp_validation

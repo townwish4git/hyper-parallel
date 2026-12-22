@@ -1,19 +1,8 @@
 # Qwen4 Exp 训练指南
 
-Qwen4 Exp 的多模态训练使用 [VLM Trainer 入口](../../../scripts/train_vl.py)。首次运行可先用
-[单卡示例](#单卡)完成一步训练，再用同一份数据切换到[单机四卡](#单机四卡)。
-
-| [启动选项](recipe/run.sh) | 模型配置                                 | 设备数 | 全局批量 | 序列长度上限 |
-| --------------------- | ------------------------------------ | --: | ---: | -----: |
-| `--single`            | [训练配置](recipe/qwen4_exp.yaml)（覆盖并行度） |   1 |    4 |   2048 |
-| `--distributed`       | [训练配置](recipe/qwen4_exp.yaml)        |   4 |    4 |   2048 |
-
-配方默认 `micro_batch_size=1`、`max_steps=100`，从本地 `model.config_path` 读取配置并随机初始化
-权重；设置 `model.pretrained_model_name_or_path` 可加载已有 HF checkpoint。`model.mtp_loss_weight=0.1`，
-设为 `0.0` 可关闭 MTP。默认四卡拓扑为 FSDP4 + CP2 + EP2。启动脚本读取
-`QWEN4_EXP_MODEL_DIR`（兼容 `MODEL_DIR`）、`QWEN4_EXP_WEIGHTS` 和 `QWEN4_EXP_DATA`（兼容 `DATA`），
-也支持在命令行末尾用 `--field=value` 覆盖配置。需要原生 Transformers 基线时可调用
-`load_model(..., force_hf=True)`。
+本目录提供基于 HyperParallel 公共模块族和本地 Qwen4 Exp 实现的训练入口，支持单卡和单机 8 卡训练。
+训练使用 [VLM Trainer 入口](../../../scripts/train_vl.py)。下面以本地 Qwen4 Exp 配置/权重和
+WikiText-103 为例，训练命令默认跑 100 步。
 
 ## 1. 目录结构
 
@@ -21,29 +10,23 @@ Qwen4 Exp 的多模态训练使用 [VLM Trainer 入口](../../../scripts/train_v
 hyper_parallel/models/qwen4_exp/
 ├── README.md                          # 训练指南
 ├── __init__.py                        # 仅暴露 get_adapter_spec() 注册入口
-├── modeling_qwen4_exp.py              # 组装视觉塔、文本解码器、输出头和可选 MTP
-├── qwen4_exp_spec.py                  # 模型注册，声明布局、物化和验证入口
+├── modeling_qwen4_exp.py              # 视觉塔、文本解码器、输出头和可选 MTP
+├── qwen4_exp_spec.py                  # 模型注册、布局、物化和原生并行绑定
+├── checkpoint_mapping.py              # GDN 权重转换与 checkpoint mixin
+├── sequence.py                        # CP 上下文、连续切片与诊断输出恢复
 ├── components/
-│   ├── batch.py                       # Qwen4 Exp 批处理与 CP 输入约定
-│   ├── checkpoint.py                  # GDN 权重转换与 checkpoint mixin
-│   ├── decoder.py                     # 解码器层、GDN/QSA/PLE 的 CP 历史与初始化
 │   ├── gated_delta_net.py             # GDN 模型族构造与 local/CP 变体
-│   ├── layout.py                      # 参数布局与原生并行绑定
-│   ├── moe.py                         # 路由专家与公共 GroupedExperts/EP 对接
-│   ├── mtp.py                         # 可选单层 MTP 草稿预测
-│   ├── sequence.py                    # CP 上下文、连续切片与诊断输出恢复
-│   └── vision.py                      # 视觉整块投影（保留 5D 卷积权重）
+│   └── moe.py                         # 路由专家与公共 GroupedExperts/EP 对接
+├── data/
+│   └── batch.py                       # Qwen4 Exp 批处理与 CP 输入约定
 ├── recipe/
-│   ├── qwen4_exp.yaml                 # 四卡 FSDP4 + CP2 + EP2 训练配方
-│   └── run.sh                         # 单卡/四卡启动脚本
-└── validation/
-    ├── __init__.py
-    ├── validation.py                  # 与 HF 参考模型做结构、模块和梯度对照
-    ├── validation.yaml                # 离线结构与模块对照清单
-    └── config_precision.json          # 8 层裁剪配置
+│   ├── qwen4_exp.yaml                 # 全量训练配方（八卡 FSDP8 + CP2 + EP2）
+│   ├── qwen4_exp_cropped.yaml         # 裁剪训练配方（保留全量词表/processor 资产）
+│   └── run.sh                         # 单卡/八卡启动脚本
 ```
 
-精度开发验证脚本和逐步 CSV 作为本地开发验证内容保存在开发工作区，不随代码库提交。
+精度开发验证脚本、逐步 CSV 以及结构与模块验证资产（`validation.py`、`validation.yaml`、
+`config_precision.json`）作为本地开发验证内容保存在开发工作区 `dist/qwen4_exp/`，不随代码库提交。
 
 模型直接由公共模块族构造，不依赖 Codegen
 生成物；本目录不提交 `generated/`。如需查看导出源码或差异，可按
@@ -66,12 +49,12 @@ Trainer 根据 `accelerator` / `fsdp_config` 建立拓扑并切分参数。
 | PLE    | HF `Qwen4ExpTextPLELayer` + 本地 `_SequenceHistory`                                                                                                                                                          | 保留哈希、卷积、EOS 屏蔽和 padding mask 语义    |
 | 视觉输入   | HF vision block / merger / RoPE + 本地 `Qwen4ExpVisionPatchProjection`                                                                                                                                       | 视觉 patch 使用等价线性整块投影，保留五维卷积参数       |
 | 位置编码   | HF `Qwen4ExpTextRotaryEmbedding` / `Qwen4ExpVisionRotaryEmbedding`                                                                                                                                         | 非持久 RoPE buffer 在 meta 物化后重建       |
-| MTP    | [components/mtp.py](components/mtp.py)                                                                                                                                                                     | 单层草稿预测，共享词嵌入和输出头                   |
-| 权重转换   | [components/checkpoint.py](components/checkpoint.py)                                                                                                                                                       | GDN QKV/卷积行排列、专家/PLE 分片和 HF 格式往返   |
+| MTP    | [modeling_qwen4_exp.py](modeling_qwen4_exp.py)                                                                                                                                                              | 单层草稿预测，共享词嵌入和输出头                   |
+| 权重转换   | [checkpoint_mapping.py](checkpoint_mapping.py)                                                                                                                                                              | GDN QKV/卷积行排列、专家/PLE 分片和 HF 格式往返   |
 
 ### 配置与权重契约
 
-[validation/config\_precision.json](validation/config_precision.json) 是用于结构检查和精度对照的
+开发验证工作区中的 `dist/qwen4_exp/validation/config_precision.json` 是用于结构检查和精度对照的
 8 层裁剪配置，覆盖两类注意力、PLE、MoE、视觉塔和 MTP；完整模型尺寸由运行时的
 `model.config_path` 指向的本地 `config.json` 决定。主要裁剪值：
 
@@ -103,7 +86,7 @@ Trainer 根据 `accelerator` / `fsdp_config` 建立拓扑并切分参数。
 - 视觉塔在创建 PatchEmbed 时直接创建整块投影，仍由 HF 执行 patch 重排、视觉块和合并层；
   完整 patch 使用等价线性投影并保留原来的五维卷积权重。
 - 训练配方固定 TP=1、PP=1；`qwen4_exp_spec.py` 会对 TP/PP 大于 1 直接报错。
-- 默认四卡拓扑为 FSDP4 + CP2 + EP2：普通参数按 4 卡分片，专家数据并行分片度为 2，
+- 默认单机 8 卡拓扑为 FSDP8 + CP2 + EP2：普通参数按 8 卡分片，专家数据并行分片度为 4，
   CP 与 EP 叠加；视觉塔、共享专家和路由在 CP 组内复制。
 - GDN 使用 CP2 Ulysses，K、V 头数均须能被 CP 度数整除；QSA 和 PLE 通过可微 AllGather
   恢复完整上下文，再沿原查询区间切回。输入长度须为 CP 度数的整数倍。
@@ -140,14 +123,15 @@ $MODEL_DIR/
 
 ### 训练数据
 
-`QWEN4_EXP_DATA`（兼容 `DATA`）指向 JSONL 文件，每行使用标准 `messages` 数组；用户消息的
-`content` 包含图片路径和文本，最后一条消息为助手回复。示例：
+参考 qwen3，训练数据使用 WikiText-103（`Salesforce/wikitext` 的 `wikitext-103-raw-v1` 训练集）。
+将每条 `text` 记录整理为 JSONL，每行使用标准 `messages` 数组，assistant 消息为待训练文本，
+最后一条消息必须为 assistant。示例：
 
 ```jsonl
-{"messages":[{"role":"user","content":[{"type":"image","image":"images/cat.jpg"},{"type":"text","text":"图里是什么动物？"}]},{"role":"assistant","content":"一只猫。"}]}
+{"messages":[{"role":"user","content":"Continue the following text."},{"role":"assistant","content":"WikiText-103 training text."}]}
 ```
 
-数据按以下顺序进入模型：
+`QWEN4_EXP_DATA`（兼容 `DATA`）指向该 JSONL 文件。数据按以下顺序进入模型：
 
 1. `AutoProcessorTransform` 调用本地 processor，生成输入和对话监督标签；最后一条消息必须来自
    assistant，padding 位置的标签填 `-100`，不参与 loss。
@@ -160,21 +144,49 @@ $MODEL_DIR/
 
 ## 4. 快速开始
 
+### 启动选项
+
+| [启动选项](recipe/run.sh) | 模型配置                                 | 设备数 | 全局批量 | 序列长度上限 |
+| --------------------- | ------------------------------------ | --: | ---: | -----: |
+| `--single`            | [全量训练配置](recipe/qwen4_exp.yaml)（覆盖并行度） |   1 |    4 |   2048 |
+| `--distributed`       | [全量训练配置](recipe/qwen4_exp.yaml)        |   8 |    4 |   2048 |
+| `--single --cropped`  | [裁剪训练配置](recipe/qwen4_exp_cropped.yaml)（覆盖并行度） |   1 |    4 |   2048 |
+| `--distributed --cropped` | [裁剪训练配置](recipe/qwen4_exp_cropped.yaml) |   8 |    4 |   2048 |
+
+`recipe/` 下保留两份训练启动配方，`model._target_` 统一使用
+`hyper_parallel.models.qwen4_exp.modeling_qwen4_exp.load_model`：
+
+- [qwen4_exp.yaml](recipe/qwen4_exp.yaml)：全量启动，使用 `model.config_path` 指向的本地完整配置；
+  设置 `model.pretrained_model_name_or_path` 可加载已有 HF checkpoint；
+- [qwen4_exp_cropped.yaml](recipe/qwen4_exp_cropped.yaml)：裁剪启动，在 `model.config` 中覆盖
+  解码器/注意力/MoE/PLE/视觉维度，保留 `config_path` 中的词表、token id 和 processor 资产。
+
+配方默认 `micro_batch_size=1`、`global_batch_size=4`、`max_steps=100`，未设置
+`pretrained_model_name_or_path` 时按配置随机初始化权重。`model.mtp_loss_weight=0.1`，
+设为 `0.0` 可关闭 MTP。默认单机 8 卡拓扑为 FSDP8 + CP2 + EP2。启动脚本读取
+`QWEN4_EXP_MODEL_DIR`（兼容 `MODEL_DIR`）、`QWEN4_EXP_WEIGHTS`、`QWEN4_EXP_DATA`（兼容 `DATA`）
+和 `QWEN4_EXP_RECIPE`，也支持在命令行末尾用 `--field=value` 覆盖配置。需要原生 Transformers
+基线时可调用 `load_model(..., force_hf=True)`。
+
 所有命令从仓库根目录运行。脚本和配方默认从本地 HF 配置随机初始化权重；设置
-`QWEN4_EXP_WEIGHTS` 可从本地 HF checkpoint 加载权重。需要原生 Transformers 基线时可调用
-`load_model(..., force_hf=True)`。
+`QWEN4_EXP_WEIGHTS` 可从本地 HF checkpoint 加载权重。
 
 ### 单卡
 
 ```bash
 export QWEN4_EXP_MODEL_DIR=/path/to/qwen4_exp
-export QWEN4_EXP_DATA=/path/to/messages.jsonl
+export QWEN4_EXP_DATA=/path/to/wikitext103_messages.jsonl
 
 bash hyper_parallel/models/qwen4_exp/recipe/run.sh --single
 ```
 
 快速检查一步训练可追加 `--training.max_steps=1`。`--single` 启动 1 个训练进程，并把 CP、EP、
-FSDP 分片度覆盖为 1；`NPROC_PER_NODE` 可覆盖进程数。
+FSDP 分片度覆盖为 1；`NPROC_PER_NODE` 可覆盖进程数。使用裁剪配方可追加 `--cropped`：
+
+```bash
+bash hyper_parallel/models/qwen4_exp/recipe/run.sh --single --cropped \
+  --training.max_steps=1
+```
 
 从本地 HF checkpoint 加载权重：
 
@@ -193,37 +205,39 @@ model = load_model("/path/to/qwen4_exp_hf_checkpoint", force_hf=True)
 
 ### 直接使用 YAML
 
-不使用 `run.sh` 时，可以把配方直接交给 `scripts/train_vl.py`；四卡示例为：
+不使用 `run.sh` 时，可以把配方直接交给 `scripts/train_vl.py`；八卡示例为：
 
 ```bash
-python -m torch.distributed.run --standalone --nproc-per-node=4 --module scripts.train_vl \
+python -m torch.distributed.run --standalone --nproc-per-node=8 --module scripts.train_vl \
   hyper_parallel/models/qwen4_exp/recipe/qwen4_exp.yaml \
   --model.config_path="$QWEN4_EXP_MODEL_DIR" \
   --dataset.model_assets.pretrained_model_name_or_path="$QWEN4_EXP_MODEL_DIR" \
   --dataset.data_path="$QWEN4_EXP_DATA"
 ```
 
+裁剪配方可直接替换为 `hyper_parallel/models/qwen4_exp/recipe/qwen4_exp_cropped.yaml`。
 调整 CP/EP/FSDP 时同步覆盖 `--accelerator.cp_size`、`--accelerator.ep_size`、
 `--fsdp_config.dp_shard_size`、`--fsdp_config.edp_shard_size`。追加
 `--model.pretrained_model_name_or_path="$QWEN4_EXP_MODEL_DIR"` 可从本地 HF checkpoint 加载权重。
 
-### 单机四卡
+### 单机 8 卡
 
 ```bash
 export QWEN4_EXP_MODEL_DIR=/path/to/qwen4_exp
-export QWEN4_EXP_DATA=/path/to/messages.jsonl
+export QWEN4_EXP_DATA=/path/to/wikitext103_messages.jsonl
 
 bash hyper_parallel/models/qwen4_exp/recipe/run.sh --distributed
 ```
 
-`--distributed` 默认启动 4 个训练进程，使用配方的 FSDP4 + CP2 + EP2（TP=1、PP=1）。
-配方默认 `micro_batch_size=1`、全局 batch 为 4；四卡拓扑的 CP 组内共享数据副本，每个数据副本
-每步累积两次梯度，单卡模式按 Trainer 规则累积到全局 batch 4。学习率固定为 `1e-5`，优化器开启
-FP32 主参数并配合 `fsdp_config.mix_precision.reduce_dtype: float32`。
+`--distributed` 默认启动 8 个训练进程，使用配方的 FSDP8 + CP2 + EP2（TP=1、PP=1）。
+配方默认 `micro_batch_size=1`、`global_batch_size=4`；八卡拓扑中 `dp_size=4`，CP 组内共享
+数据副本，每个数据副本每步执行 1 个 micro-batch；单卡模式按 Trainer 规则累积 4 个 micro-batch
+到全局 batch 4。学习率固定为 `1e-5`，优化器开启 FP32 主参数并配合
+`fsdp_config.mix_precision.reduce_dtype: float32`。
 
 ### 保存和恢复检查点
 
-配方默认关闭检查点保存。以下示例使用相同的四卡配置在第 5 步保存 Trainer 分布式检查点，再从该
+配方默认关闭检查点保存。以下示例使用相同的八卡配置在第 5 步保存 Trainer 分布式检查点，再从该
 检查点恢复到第 10 步；`training.max_steps` 表示目标总步数：
 
 ```bash
@@ -252,19 +266,9 @@ python -m hyper_parallel.codegen generate \
 
 ## 5. 验证
 
-结构与模块门禁使用 [validation/validation.yaml](validation/validation.yaml) 和
-[validation/config\_precision.json](validation/config_precision.json)，无需下载权重：
-
-```bash
-M=hyper_parallel/models/qwen4_exp
-V=$(mktemp -d)
-for dtype in float32 bfloat16; do
-  python -m hyper_parallel.tools.model_integration check \
-    --manifest "$M/validation/validation.yaml" --output-dir "$V/$dtype"
-  python -m hyper_parallel.tools.model_integration parity \
-    --manifest "$M/validation/validation.yaml" --output-dir "$V/$dtype" --dtype "$dtype"
-done
-```
+结构与模块验证资产（`validation.py`、`validation.yaml`、`config_precision.json`）已作为本地开发
+验证内容保存在开发工作区 `dist/qwen4_exp/validation/`，不随代码库提交；模型包不再声明
+validation provider。结构与模块验证结果通过该工作区中的验证流程复现。
 
 训练精度验证使用四条路径（Transformers 单卡、HyperParallel 单卡、FSDP4、FSDP4+CP2+EP2），
 在四张 Ascend 910B3 上使用固定初始权重和固定数据完成 500 步 COCO 图文对照，整组最大绝对误差
@@ -286,11 +290,11 @@ done
 
 ## 6. 限制与后续计划
 
-- 训练配方固定 TP=1、PP=1；默认拓扑为 FSDP4 + CP2 + EP2，修改并行度时需同步调整
+- 训练配方固定 TP=1、PP=1；默认拓扑为 FSDP8 + CP2 + EP2，修改并行度时需同步调整
   `cp_size`、`ep_size`、`dp_shard_size` 和 `edp_shard_size`。
 - GDN 使用 CP2 Ulysses，K、V 头数须能被 CP 度数整除；输入长度须为 CP 度数的整数倍。
-- QSA 和 PLE 通过可微 AllGather 恢复完整上下文，输入越长显存和通信开销越高；四卡拓扑适合小尺寸
-  验证，完整权重所需容量要按实际设备单独评估。
+- QSA 和 PLE 通过可微 AllGather 恢复完整上下文，输入越长显存和通信开销越高；默认 8 卡拓扑适合
+  小尺寸验证，完整权重所需容量要按实际设备单独评估。
 - 训练使用完整未拼接序列，不支持拼接独立文档，也不支持 KV cache；MTP 仅支持 1 个草稿层且共享
   词嵌入和输出头。
 - 当前沿用 GDN eager 后端，融合后端的精度和性能需单独验证。

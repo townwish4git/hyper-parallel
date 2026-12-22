@@ -47,12 +47,12 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 )
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
-from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 from hyper_parallel.models.qwen4_exp import modeling_qwen4_exp as qwen4_exp
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.module_build import model_weight_mapping
-from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
+from hyper_parallel.models.qwen4_exp.checkpoint_mapping import convert_gdn_state
 from hyper_parallel.models.qwen4_exp.components.gated_delta_net import (
     Qwen4ExpCPGatedDeltaNet,
     Qwen4ExpTextGatedDeltaNet,
@@ -61,18 +61,49 @@ from hyper_parallel.models.qwen4_exp.components.gated_delta_net import (
 from hyper_parallel.models.qwen4_exp.components.moe import (
     Qwen4ExpTextSparseMoeBlock,
 )
-from hyper_parallel.models.qwen4_exp.components.vision import (
-    Qwen4ExpVisionPatchProjection,
-)
 from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
+    Qwen4ExpVisionPatchProjection,
 )
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
-from hyper_parallel.models.qwen4_exp.validation import build_validation_model
-from hyper_parallel.models.qwen4_exp.validation.validation import _ReferenceDraft
+from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
 from hyper_parallel.trainer.config.parser import load_training_config
 
 _CONFIG = Path(__file__).with_name("tiny_config.json")
+
+
+class _ReferenceDraft(torch.nn.Module):
+    """Compose the published MTP fusion equation with independent HF decoder layers."""
+
+    def __init__(self, config: Qwen4ExpConfig) -> None:
+        super().__init__()
+        self.config = config
+        width = config.hidden_size
+        self.pre_fc_norm_hidden = hf.Qwen4ExpTextRMSNorm(config.hc_count * width, eps=config.rms_norm_eps)
+        self.pre_fc_norm_embedding = hf.Qwen4ExpTextRMSNorm(width, eps=config.rms_norm_eps)
+        self.fc_embedding = torch.nn.Linear(width, width, bias=False)
+        self.fc_hidden = torch.nn.Linear(width, width, bias=False)
+        self.layers = torch.nn.ModuleList([hf.Qwen4ExpTextDecoderLayer(config, 0)])
+        self.hyper_connection_mixer = hf.Qwen4ExpTextGatedResidual(config, use_combine=False)
+        self.rotary_emb = hf.Qwen4ExpTextRotaryEmbedding(config)
+
+    def forward(self, hidden_states, next_embeddings, position_ids, attention_mask):
+        streams = self.pre_fc_norm_hidden(hidden_states).chunk(self.config.hc_count, dim=-1)
+        embedding = self.fc_embedding(self.pre_fc_norm_embedding(next_embeddings))
+        fused = torch.cat([
+            torch.nn.functional.linear(stream, self.fc_hidden.weight) + embedding for stream in streams
+        ], dim=-1)
+        decoded = self.layers[0](fused, self.rotary_emb(fused, position_ids), attention_mask=attention_mask)
+        return self.hyper_connection_mixer(decoded)
+
+
+def _build_recipe_model(config_path: str, recipe: str):
+    """Build the training tree with recipe parallelism and a draft layer."""
+    setup = DistributedSetup()
+    normalize_distributed_setup_overrides(setup, load_training_config(recipe))
+    return qwen4_exp.load_model(
+        config_path=config_path, mtp_loss_weight=0.1, model_init_dtype="float32", distributed_setup=setup
+    )
 
 
 def tiny_config() -> Qwen4ExpConfig:
@@ -167,35 +198,39 @@ class TestDirectModel(unittest.TestCase):
 
     def test_recipe_online_batch(self) -> None:
         """Keep media, positions and unshifted labels global before CP slices the fused embeddings."""
-        config = load_training_config(Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml")
-        self.assertFalse(config.plan_overrides)
-        self.assertGreater(config.training.epochs * config.training.max_steps, 0)
-        target = config.dataloader.get_batch
-        self.assertTrue(issubclass(target.callable, OmniParallelBatch))
-        ids = torch.tensor([[502, 500, 503, 10, 11, 12]])
-        source = {
-            "input_ids": ids,
-            "attention_mask": torch.ones_like(ids),
-            "mm_token_type_ids": ids.eq(500).int(),
-            "labels": torch.tensor([[-100, -100, -100, -100, 11, 12]]),
-            "image_grid_thw": torch.tensor([[1, 2, 2]]),
-            "pixel_values": torch.ones(4, 1536),
-        }
-        for rank in range(2):
-            context = DataLoaderParallelContext(cp_rank=rank, cp_world_size=2)
-            batch = target.build(mesh_context=MeshContext(), dataloader_context=context, device="cpu")
-            inputs, loss = batch(iter([source]))
-            torch.testing.assert_close(inputs, source)
-            torch.testing.assert_close(loss["labels"], source["labels"])
+        recipe_dir = Path(qwen4_exp.__file__).parent / "recipe"
+        for recipe_name in ("qwen4_exp.yaml", "qwen4_exp_cropped.yaml"):
+            with self.subTest(recipe=recipe_name):
+                config = load_training_config(recipe_dir / recipe_name)
+                self.assertIs(config.model.callable, qwen4_exp.load_model)
+                self.assertFalse(config.plan_overrides)
+                self.assertGreater(config.training.epochs * config.training.max_steps, 0)
+                target = config.dataloader.get_batch
+                self.assertTrue(issubclass(target.callable, OmniParallelBatch))
+                ids = torch.tensor([[502, 500, 503, 10, 11, 12]])
+                source = {
+                    "input_ids": ids,
+                    "attention_mask": torch.ones_like(ids),
+                    "mm_token_type_ids": ids.eq(500).int(),
+                    "labels": torch.tensor([[-100, -100, -100, -100, 11, 12]]),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                    "pixel_values": torch.ones(4, 1536),
+                }
+                for rank in range(2):
+                    context = DataLoaderParallelContext(cp_rank=rank, cp_world_size=2)
+                    batch = target.build(mesh_context=MeshContext(), dataloader_context=context, device="cpu")
+                    inputs, loss = batch(iter([source]))
+                    torch.testing.assert_close(inputs, source)
+                    torch.testing.assert_close(loss["labels"], source["labels"])
 
     def test_recipe_materialization(self) -> None:
         """Rebuild the recipe on meta twice and catch uninitialized router or draft weights."""
         recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
         with TemporaryDirectory() as directory:
             tiny_config().save_pretrained(directory)
-            first = build_validation_model(directory, str(recipe))
+            first = _build_recipe_model(directory, str(recipe))
             torch.manual_seed(42)
-            second = build_validation_model(directory, str(recipe))
+            second = _build_recipe_model(directory, str(recipe))
         layers = first.model.language_model.layers
         self.assertIsInstance(layers[0].linear_attn, GatedDeltaNetModule)
         self.assertIsInstance(layers[0].mlp.experts, GroupedExpertsModule)

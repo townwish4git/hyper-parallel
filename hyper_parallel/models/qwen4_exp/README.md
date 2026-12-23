@@ -286,22 +286,22 @@ python -m hyper_parallel.codegen generate \
 | Transformers 单卡 → HP 单卡 | 150（提前停止） | 0.001533 | 0.0130% | 0.008777 | 0.5403% |
 | Transformers 单卡 → FSDP4 四卡 | 500 | 0.000827 | 0.0071% | 0.002785 | 0.1887% |
 | Transformers 单卡 → FSDP4+CP2+EP2 四卡 | 500 | 0.000791 | 0.0068% | 0.003326 | 0.2268% |
+| Transformers 单卡 → FSDP8+CP2+EP2 八卡 | 500 | 0.000806 | 0.0070% | 0.003121 | 0.2114% |
 | FSDP4 四卡 → FSDP4+CP2+EP2 四卡 | 500 | 0.000684 | 0.0059% | 0.002850 | 0.1977% |
 
 结论：
 
 - 所有对照的 loss 和 grad_norm 均满足 MAE ≤ 0.01 或 MRE ≤ 1% 的误差标准。
 - loss 同时满足最大绝对误差 < 0.01、最大相对误差 < 1% 的标准：各对照最大绝对误差为
-  0.0052–0.0090，最大相对误差为 0.0438%–0.0764%。
+  0.0052–0.0093，最大相对误差为 0.0438%–0.0790%。
 - grad_norm 不满足严格的逐步最大误差标准：最大绝对误差为 0.0521–0.1005，最大相对误差为
-  3.0164%–6.3208%，存在少量越界步（HP 单卡 47/150、FSDP4 38/500、FSDP4+CP2+EP2 43/500）。
-  该差异模式与单卡 HP 一致，主要来自 HF 原生 FLA Triton GDN 与 HP eager GDN 的数值差异，并非
-  分布式切分引入的回归；C → D 引入 CP2/EP2 后 grad MAE 仅从 0.002785 增至 0.002850
-  （MRE 0.1887% → 0.1977%）。
+  3.0164%–6.3208%，存在少量越界步（HP 单卡 47/150、FSDP4 38/500、FSDP4+CP2+EP2 43/500、
+  FSDP8+CP2+EP2 48/500）。该差异模式与单卡 HP 一致，主要来自 HF 原生 FLA Triton GDN 与
+  HP eager GDN 的数值差异，并非分布式切分引入的回归；C → D 引入 CP2/EP2 后 grad MAE 仅从
+  0.002785 增至 0.002850（MRE 0.1887% → 0.1977%），八卡 E 组 grad MAE 为 0.003121
+  （MRE 0.2114%）。
 - 综合来看，loss 满足 MAE/MRE 与最大误差两类标准；grad_norm 仅满足 MAE/MRE 标准，建议以
   MAE/MRE 作为跨 GDN 后端的验收标准，或在统一 GDN 后端后再评估最大误差。
-- 8 卡 FSDP8 + CP2 + EP2（`--distributed --cropped`）的 Trainer 500 步验证尚未完成，待设备空闲后
-  补充。
 
 ### 性能、续训和确定性
 
@@ -314,9 +314,10 @@ python -m hyper_parallel.codegen generate \
 | HP 单卡 150 步 | 32.278s | 32.110s | 33.433s | 19.43 token/s | 7.668GB | 8.289GB |
 | FSDP4 四卡 500 步 | 8.960s | 8.536s | 11.975s | 67.86 token/s | 6.307GB | 6.785GB |
 | FSDP4+CP2+EP2 四卡 500 步 | 18.151s | 17.324s | 21.802s | 33.51 token/s* | 5.387GB | 5.740GB |
+| FSDP8+CP2+EP2 八卡 500 步 | 9.902s | 8.750s | 13.122s | 61.37 token/s* | 5.110GB | 5.668GB |
 
-\* D 组使用 CP2，日志中的 `step_tokens` / `tokens_per_second` 按 2 倍 token 统计（日志显示约
-66.6 token/s）；表中已按真实数据 token 数 304240 折算。
+\* D/E 组使用 CP2，日志中的 `step_tokens` / `tokens_per_second` 按 2 倍 token 统计（日志显示
+D 组约 66.6 token/s、E 组约 122.7 token/s）；表中已按真实数据 token 数 304240 折算。
 
 观察：
 
@@ -325,6 +326,8 @@ python -m hyper_parallel.codegen generate \
 - FSDP4 四卡有效吞吐约为 HF 单卡的 3.31x（4 卡并行效率约 82.8%）。
 - FSDP4+CP2+EP2 四卡稳态步时约为 FSDP4 的 2.03x，有效吞吐约为其一半，但峰值显存降低约 15%；
   在该裁剪小模型上 CP/EP 通信开销占主导。
+- FSDP8+CP2+EP2 八卡稳态步时 9.902s（中位数 8.750s），有效吞吐 61.37 token/s，约为 HF 单卡的
+  3.0x、四卡 D 组的 1.83x；峰值显存 5.110GB / 5.668GB，为四组最低。
 - 融合算子方面，HP 日志中 `grouped_matmul`、`moe_token_permute`、`moe_token_unpermute`、
   `swiglu` 使用 `torch_npu` 后端；`causal_conv1d` 和 `gdn(zero_state)` 仍为 `native`。
   单算子耗时尚未采集，需要 msprof / torch_npu profiler 进一步分析。
@@ -341,10 +344,9 @@ python -m hyper_parallel.codegen generate \
   词嵌入和输出头。
 - 当前沿用 GDN eager 后端，融合后端的精度和性能需单独验证；HP eager 与 HF FLA Triton 的数值差异
   会使 grad_norm 出现个别最大绝对误差越界，建议按 MAE / MRE 验收。
-- 精度结果覆盖裁剪模型的直接训练循环和 Trainer 路径（单卡 HF/HP、四卡 FSDP4、四卡 FSDP4+CP2+EP2）；
-  8 卡 FSDP8+CP2+EP2 的 Trainer 500 步结果、完整权重和大词表模型尚未验证。
-- 未验证项：完整权重上的精度与性能验证、8 卡 Trainer 500 步、多卡断点续训、两次同配置确定性复跑、
-  单算子融合性能分析。
+- 精度结果覆盖裁剪模型的直接训练循环和 Trainer 路径（单卡 HF/HP、四卡 FSDP4、四卡 FSDP4+CP2+EP2、
+  八卡 FSDP8+CP2+EP2）；完整权重和大词表模型尚未验证。
+- 未验证项：完整权重上的精度与性能验证、多卡断点续训、两次同配置确定性复跑、单算子融合性能分析。
 
 遇到启动问题时，先检查可见卡数、模型目录和 processor 文件、数据 JSONL、序列长度与 CP 度数的
 整除关系。常见问题见 [HyperParallel FAQ](../../../docs/faq.zh.md)。

@@ -17,6 +17,7 @@ training:
   loss_aggregation: token_weighted
   max_grad_norm: 1.0
   seed: 42
+  enable_full_determinism: false
 
 accelerator:
   tp_size: 1

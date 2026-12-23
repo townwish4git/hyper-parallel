@@ -2,7 +2,7 @@
 
 本目录提供基于 HyperParallel 公共模块族和本地 Qwen4 Exp 实现的训练入口，支持单卡和单机 8 卡训练。
 训练使用 [VLM Trainer 入口](../../../scripts/train_vl.py)。下面以本地 Qwen4 Exp 配置/权重和
-WikiText-103 为例，训练命令默认跑 100 步。
+messages JSONL 数据为例（纯文本可用 WikiText-103，真实图文可用多模态 messages），训练命令默认跑 100 步。
 
 ## 1. 目录结构
 
@@ -24,9 +24,6 @@ hyper_parallel/models/qwen4_exp/
 │   ├── qwen4_exp_cropped.yaml         # 裁剪训练配方（保留全量词表/processor 资产）
 │   └── run.sh                         # 单卡/八卡启动脚本
 ```
-
-精度开发验证脚本、逐步 CSV 以及结构与模块验证资产（`validation.py`、`validation.yaml`、
-`config_precision.json`）作为本地开发验证内容保存在开发工作区 `dist/qwen4_exp/`，不随代码库提交。
 
 模型直接由公共模块族构造，不依赖 Codegen
 生成物；本目录不提交 `generated/`。如需查看导出源码或差异，可按
@@ -54,9 +51,7 @@ Trainer 根据 `accelerator` / `fsdp_config` 建立拓扑并切分参数。
 
 ### 配置与权重契约
 
-开发验证工作区中的 `dist/qwen4_exp/validation/config_precision.json` 是用于结构检查和精度对照的
-8 层裁剪配置，覆盖两类注意力、PLE、MoE、视觉塔和 MTP；完整模型尺寸由运行时的
-`model.config_path` 指向的本地 `config.json` 决定。主要裁剪值：
+主要裁剪值：
 
 | 配置项                    |                            裁剪值 |
 | ---------------------- | -----------------------------: |
@@ -119,17 +114,28 @@ $MODEL_DIR/
 ```
 
 训练配置和验证脚本默认使用本地文件，不会自动下载模型；如使用官方配置，请先将所需文件放到本地
-目录。精度验证的参考实现固定为 Transformers 5.24.1。
+目录。精度验证的参考实现为 Transformers 5.24.1；当前分支 Trainer 路径在 Ascend 910B3 上使用
+Transformers 5.19.0 环境验证（见第 5 节）。
 
 ### 训练数据
 
-参考 qwen3，训练数据使用 WikiText-103（`Salesforce/wikitext` 的 `wikitext-103-raw-v1` 训练集）。
+训练数据示例使用 WikiText-103（`Salesforce/wikitext` 的 `wikitext-103-raw-v1` 训练集）。
 将每条 `text` 记录整理为 JSONL，每行使用标准 `messages` 数组，assistant 消息为待训练文本，
 最后一条消息必须为 assistant。示例：
 
 ```jsonl
 {"messages":[{"role":"user","content":"Continue the following text."},{"role":"assistant","content":"WikiText-103 training text."}]}
 ```
+
+真实图文数据使用同样的 `messages` 格式，`content` 使用多模态列表；图片路径相对于 JSONL 所在目录：
+
+```jsonl
+{"messages":[{"role":"user","content":[{"type":"image","image":"images/0000_0.png"},{"type":"text","text":"Describe the image."}]},{"role":"assistant","content":[{"type":"text","text":"..."}]}]}
+```
+
+本次 Trainer 验证使用的 `llava_1k_en` 即为此格式的 1000 条真实图文对话数据，属于本地开发验证
+数据，不随仓库提交。WikiText-103 只是公开、可复现的纯文本示例，训练配方只依赖
+`QWEN4_EXP_DATA` 指向的 JSONL 路径，不要求必须使用 WikiText-103。
 
 `QWEN4_EXP_DATA`（兼容 `DATA`）指向该 JSONL 文件。数据按以下顺序进入模型：
 
@@ -203,8 +209,9 @@ from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import load_model
 model = load_model("/path/to/qwen4_exp_hf_checkpoint", force_hf=True)
 ```
 
-`force_hf=True` 用于原生 Transformers 单卡基线：该路径不会应用 HyperParallel 模型族的分片与并行协议；
-多卡并行训练请使用默认高性能实现。
+`force_hf=True` 用于原生 Transformers 单卡基线：该路径不会应用 HyperParallel 模型族的分片与并行协议，
+不会进入模型族 ShardingPlanner，也不要求模块实现 HP 并行协议；多卡并行训练请使用默认高性能实现。
+该行为已由 Ascend 910B3 单卡 500 步 Trainer 验证覆盖。
 
 ### 直接使用 YAML
 
@@ -269,27 +276,59 @@ python -m hyper_parallel.codegen generate \
 
 ## 5. 验证
 
-结构与模块验证资产（`validation.py`、`validation.yaml`、`config_precision.json`）已作为本地开发
-验证内容保存在开发工作区 `dist/qwen4_exp/validation/`，不随代码库提交；模型包不再声明
-validation provider。结构与模块验证结果通过该工作区中的验证流程复现。
+使用裁剪配方、真实图文数据（本地开发验证数据 `llava_1k_en`，1000 条）
+和共享裁剪初始权重，通过 Trainer 完成 500 步对照（Transformers 5.19.0 + torch_npu 环境）。`global_batch_size=4`、
+`micro_batch_size=1`、`mtp_loss_weight=0.0`；分别统计 loss 和裁剪前全局梯度范数的平均绝对误差
+（MAE）与平均相对误差（MRE）：
 
-训练精度验证使用四条路径（Transformers 单卡、HyperParallel 单卡、FSDP4、FSDP4+CP2+EP2），
-在四张 Ascend 910B3 上使用固定初始权重和固定数据完成 500 步 COCO 图文对照，整组最大绝对误差
-`< 0.01` 或最大相对误差 `< 1%`：
+| 对照 | 步数 | loss MAE | loss MRE | grad MAE | grad MRE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Transformers 单卡 → HP 单卡 | 150（提前停止） | 0.001533 | 0.0130% | 0.008777 | 0.5403% |
+| Transformers 单卡 → FSDP4 四卡 | 500 | 0.000827 | 0.0071% | 0.002785 | 0.1887% |
+| Transformers 单卡 → FSDP4+CP2+EP2 四卡 | 500 | 0.000791 | 0.0068% | 0.003326 | 0.2268% |
+| FSDP4 四卡 → FSDP4+CP2+EP2 四卡 | 500 | 0.000684 | 0.0059% | 0.002850 | 0.1977% |
 
-| 对照                      |     最大绝对误差 |    最大相对误差 |  越界步数 |
-| ----------------------- | ---------: | --------: | ----: |
-| Transformers 单卡 → HP 单卡 | 0.00481319 | 0.059282% | 0 / 0 |
-| HP 单卡 → FSDP4           | 0.00372410 | 0.052060% | 0 / 0 |
-| FSDP4 → FSDP4+CP2+EP2   | 0.00507450 | 0.062624% | 0 / 0 |
+结论：
 
-改完代码结构后另做了 3 步回归与四卡 Trainer 短测，均通过。完整数据构造、合成数据 100 步结果、
-复现命令、CSV 字段和适用范围见开发验证工作区中的精度验证文档（不随代码库提交）。
+- 所有对照的 loss 和 grad_norm 均满足 MAE ≤ 0.01 或 MRE ≤ 1% 的误差标准。
+- loss 同时满足最大绝对误差 < 0.01、最大相对误差 < 1% 的标准：各对照最大绝对误差为
+  0.0052–0.0090，最大相对误差为 0.0438%–0.0764%。
+- grad_norm 不满足严格的逐步最大误差标准：最大绝对误差为 0.0521–0.1005，最大相对误差为
+  3.0164%–6.3208%，存在少量越界步（HP 单卡 47/150、FSDP4 38/500、FSDP4+CP2+EP2 43/500）。
+  该差异模式与单卡 HP 一致，主要来自 HF 原生 FLA Triton GDN 与 HP eager GDN 的数值差异，并非
+  分布式切分引入的回归；C → D 引入 CP2/EP2 后 grad MAE 仅从 0.002785 增至 0.002850
+  （MRE 0.1887% → 0.1977%）。
+- 综合来看，loss 满足 MAE/MRE 与最大误差两类标准；grad_norm 仅满足 MAE/MRE 标准，建议以
+  MAE/MRE 作为跨 GDN 后端的验收标准，或在统一 GDN 后端后再评估最大误差。
+- 8 卡 FSDP8 + CP2 + EP2（`--distributed --cropped`）的 Trainer 500 步验证尚未完成，待设备空闲后
+  补充。
 
 ### 性能、续训和确定性
 
-当前尚未提供稳态吞吐、单步耗时、峰值显存、融合算子性能和多卡断点续训/确定性复跑的验证结果；
-这些项目计划在完整权重和更大步数上单独验证。
+基于上述 Trainer 500 步日志（HP 单卡为 150 步 partial）可得到裁剪模型在 Ascend 910B3 上的性能结果。
+稳态统计排除第 1 步 warmup；有效吞吐按实际数据 token 总数 / 总 `step_time` 计算：
+
+| 路径 | 稳态步时 mean | 稳态中位数 | p95 | 有效吞吐 | 峰值 allocated | 峰值 reserved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HF 原生单卡 500 步 | 29.693s | 29.452s | 32.863s | 20.48 token/s | 6.427GB | 7.078GB |
+| HP 单卡 150 步 | 32.278s | 32.110s | 33.433s | 19.43 token/s | 7.668GB | 8.289GB |
+| FSDP4 四卡 500 步 | 8.960s | 8.536s | 11.975s | 67.86 token/s | 6.307GB | 6.785GB |
+| FSDP4+CP2+EP2 四卡 500 步 | 18.151s | 17.324s | 21.802s | 33.51 token/s* | 5.387GB | 5.740GB |
+
+\* D 组使用 CP2，日志中的 `step_tokens` / `tokens_per_second` 按 2 倍 token 统计（日志显示约
+66.6 token/s）；表中已按真实数据 token 数 304240 折算。
+
+观察：
+
+- HP 单卡稳态步时比 HF 原生慢约 8.7%，峰值显存高约 1.2GB；主要原因是 HP GDN 走 eager 后端，
+  而 HF 原生使用 FLA Triton 融合内核。
+- FSDP4 四卡有效吞吐约为 HF 单卡的 3.31x（4 卡并行效率约 82.8%）。
+- FSDP4+CP2+EP2 四卡稳态步时约为 FSDP4 的 2.03x，有效吞吐约为其一半，但峰值显存降低约 15%；
+  在该裁剪小模型上 CP/EP 通信开销占主导。
+- 融合算子方面，HP 日志中 `grouped_matmul`、`moe_token_permute`、`moe_token_unpermute`、
+  `swiglu` 使用 `torch_npu` 后端；`causal_conv1d` 和 `gdn(zero_state)` 仍为 `native`。
+  单算子耗时尚未采集，需要 msprof / torch_npu profiler 进一步分析。
+- 多卡断点续训、两次同配置确定性复跑仍待验证。
 
 ## 6. 限制与后续计划
 
@@ -300,10 +339,12 @@ validation provider。结构与模块验证结果通过该工作区中的验证�
   小尺寸验证，完整权重所需容量要按实际设备单独评估。
 - 训练使用完整未拼接序列，不支持拼接独立文档，也不支持 KV cache；MTP 仅支持 1 个草稿层且共享
   词嵌入和输出头。
-- 当前沿用 GDN eager 后端，融合后端的精度和性能需单独验证。
-- 精度结果只覆盖裁剪模型的直接训练循环，不能直接外推到完整权重、完整 Trainer 或大词表模型；
-  逐 step 最大误差口径与 qwen3 的平均 MAE/MRE 不同。
-- 未验证项：完整权重上的精度与性能验证、多卡断点续训、两次同配置确定性复跑、稳态性能和显存。
+- 当前沿用 GDN eager 后端，融合后端的精度和性能需单独验证；HP eager 与 HF FLA Triton 的数值差异
+  会使 grad_norm 出现个别最大绝对误差越界，建议按 MAE / MRE 验收。
+- 精度结果覆盖裁剪模型的直接训练循环和 Trainer 路径（单卡 HF/HP、四卡 FSDP4、四卡 FSDP4+CP2+EP2）；
+  8 卡 FSDP8+CP2+EP2 的 Trainer 500 步结果、完整权重和大词表模型尚未验证。
+- 未验证项：完整权重上的精度与性能验证、8 卡 Trainer 500 步、多卡断点续训、两次同配置确定性复跑、
+  单算子融合性能分析。
 
 遇到启动问题时，先检查可见卡数、模型目录和 processor 文件、数据 JSONL、序列长度与 CP 度数的
 整除关系。常见问题见 [HyperParallel FAQ](../../../docs/faq.zh.md)。

@@ -15,13 +15,12 @@
 """Check discovery without importing the optional Transformers modeling implementation."""
 
 import unittest
-from importlib.resources import files
 from types import SimpleNamespace
 
 from hyper_parallel.models.module_build import resolve_effective_model_spec
+from hyper_parallel.models.qwen4_exp import get_adapter_spec
 from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.models.registry import family_dir_for_model_type, get_model_adapter
-from hyper_parallel.tools.model_integration.manifest import load_manifest
 
 
 class TestRegistration(unittest.TestCase):
@@ -33,6 +32,7 @@ class TestRegistration(unittest.TestCase):
         Expectation: The old text-only family retains its registration and directory.
         """
         text = get_model_adapter("Qwen4ExpForCausalLM")
+        self.assertIs(get_adapter_spec(), MODEL_SPEC)
         self.assertIs(get_model_adapter("qwen4_exp"), MODEL_SPEC)
         self.assertIs(get_model_adapter("Qwen4ExpForConditionalGeneration"), MODEL_SPEC)
         self.assertEqual(family_dir_for_model_type(MODEL_SPEC.model_type), "qwen4_exp")
@@ -42,17 +42,4 @@ class TestRegistration(unittest.TestCase):
         for spec in (text, MODEL_SPEC):
             config = SimpleNamespace(model_type=spec.model_type, architectures=[spec.architecture])
             self.assertIs(resolve_effective_model_spec(config), spec)
-
-    def test_validation_recipe(self) -> None:
-        """Feature: Model-local validation.
-        Description: Resolve the manifest independently of the repository working directory.
-        Expectation: The reference config and Trainer recipe are present next to the manifest.
-        """
-        model_dir = files("hyper_parallel.models.qwen4_exp")
-        validation_dir = model_dir / "validation"
-        manifest = load_manifest(validation_dir / "validation.yaml")
-        self.assertIs(get_model_adapter(manifest.family), MODEL_SPEC)
-        self.assertEqual(manifest.reference_path, validation_dir / "config_precision.json")
-        self.assertEqual(manifest.launcher_config_path, model_dir / "recipe" / "qwen4_exp.yaml")
-        self.assertTrue(manifest.reference_path.is_file())
-        self.assertTrue(manifest.launcher_config_path.is_file())
+        self.assertIsNone(MODEL_SPEC.validation)

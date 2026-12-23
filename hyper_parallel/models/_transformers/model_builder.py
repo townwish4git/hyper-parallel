@@ -247,11 +247,17 @@ def _init_model(
     return True, model
 
 
-def _has_module_owned_layouts(model):
-    """Family/native declarations remain active even for a size-one job."""
-    spec = resolve_model_adapter(model)
-    if spec is not None and (spec.sharding is not None or spec.native_parallel is not None):
-        return True
+def _has_module_owned_layouts(model, *, is_hf_model: bool = False):
+    """Return whether this model instance owns family/native parallel declarations.
+
+    Registry adapters describe the HyperParallel implementation of a model type; a
+    native Transformers instance loaded through ``force_hf`` must not inherit those
+    declarations merely because the adapter is registered for its model type.
+    """
+    if not is_hf_model:
+        spec = resolve_model_adapter(model)
+        if spec is not None and (spec.sharding is not None or spec.native_parallel is not None):
+            return True
     return any(boundary.info.resolved.sharding is not None for boundary in collect_family_modules(model))
 
 
@@ -286,7 +292,8 @@ def _plan_and_apply_sharding(
     if (
         sharding_planner is None
         or mesh is None
-        or (is_hf_model and not model_sharding_requested and not _has_module_owned_layouts(model))
+        or (is_hf_model and not model_sharding_requested
+            and not _has_module_owned_layouts(model, is_hf_model=is_hf_model))
     ):
         return model, None
     if mesh.device_mesh is None:

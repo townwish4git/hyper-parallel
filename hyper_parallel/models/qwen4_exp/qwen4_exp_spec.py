@@ -14,6 +14,8 @@
 # ============================================================================
 """Lazy registration and training contracts for the multimodal model."""
 
+from typing import Any
+
 import torch
 from torch import nn
 
@@ -21,28 +23,90 @@ from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext,
     collect_family_modules,
 )
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed.module_binding import (
+    NativeParallelBindingRequest,
+    ParallelModuleSpec,
+)
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.materialization import register_rebuildable_buffer
-from hyper_parallel.models.registry import register_custom_model
-from hyper_parallel.models.validation_spec import ModelValidationSpec
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
-from .components.layout import native_parallel
-from .components.sequence import sequence_context
+from .sequence import sequence_context
 
 
-def _validation() -> ModelValidationSpec:
-    # The pinned HF reference is optional during model discovery.
-    from .validation import get_validation_spec  # pylint: disable=import-outside-toplevel
+def sequence_layout(*, module: Any, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
+    """Keep weights replicated and describe contiguous sequence ownership.
 
-    return get_validation_spec()
+    Args:
+        module: Module whose execution or layout is being configured.
+        module_fqn: Module fqn used by this operation.
+        member: Member used by this operation.
+        context: Model construction or numerical-validation context.
+    """
+    del member
+    replicated = {axis: Replicate() for axis in context.axis_sizes if axis in ("tp", "cp")}
+    local = dict(replicated)
+    if context.axis_sizes["cp"] > 1 and not module_fqn.startswith("model.visual."):
+        local["cp"] = Shard(1)
+    params = {name: dict(replicated) for name, _ in module.named_parameters()}
+    inputs = {"hidden_states": local}
+    outputs = {"output": local}
+    return ModuleShardingSpec(
+        params=params,
+        in_src=inputs,
+        in_dst=inputs,
+        out_src=outputs,
+        out_dst=outputs,
+        out_names=["output", "attention_weights"] if hasattr(module, "indexer") else None,
+    )
+
+
+def validate_sequence_layout(*, module: Any, sharding: ModuleShardingSpec, context: Any) -> None:
+    """Reject parameter sharding that the gather-based component does not implement.
+
+    Args:
+        module: Module whose execution or layout is being configured.
+        sharding: Declared parameter and activation layouts.
+        context: Model construction or numerical-validation context.
+    """
+    del module, context
+    for axes in sharding.params.values():
+        if any(not isinstance(placement, Replicate) for placement in axes.values()):
+            raise ValueError("Qwen4 QSA, PLE and vision attention require replicated parameters")
+
+
+def native_parallel(*, model: Any, context: Any) -> tuple[NativeParallelBindingRequest, ...]:
+    """Declare existing class forwards to the planner without injecting computation.
+
+    Args:
+        model: Final constructed training model.
+        context: Model construction or numerical-validation context.
+    """
+    requests = []
+    for name, module in model.named_modules():
+        if name.endswith((".self_attn", ".ple")):
+            kind = "cp" if context.axis_sizes["cp"] > 1 else "none"
+            protocol = ParallelModuleSpec(
+                "qwen4.sequence_history",
+                kind,
+                {"gather_history": ("hidden_states",)},
+                validate=validate_sequence_layout,
+            )
+        elif name.startswith("model.visual.blocks.") and name.endswith(".attn"):
+            protocol = ParallelModuleSpec("qwen4.replicated_vision", validate=validate_sequence_layout)
+        else:
+            continue
+        requests.append(NativeParallelBindingRequest((name,), protocol, sequence_layout))
+    return tuple(requests)
 
 
 def _materialization(model: nn.Module) -> None:
     """Restore deterministic rotary buffers without touching persistent n-gram state."""
     # Registry construction attaches the mesh after the HF constructor returns.
     text = model.model.language_model
-    if text.cp is None:
+    if hasattr(text, "cp") and text.cp is None:
         text.cp = sequence_context(getattr(model, "_hp_module_build_context", None))
         if hasattr(model, "mtp"):
             model.mtp.cp = text.cp
@@ -73,7 +137,9 @@ MODEL_SPEC = ModelAdapterSpec(
     native_parallel=native_parallel,
     sharding=_sharding,
     materialization=_materialization,
-    validation=_validation,
 )
+register_model_adapter(MODEL_SPEC)
 register_custom_model(MODEL_SPEC.architecture, "hyper_parallel.models.qwen4_exp.modeling_qwen4_exp",
                       MODEL_SPEC.architecture)
+
+__all__ = ["MODEL_SPEC"]

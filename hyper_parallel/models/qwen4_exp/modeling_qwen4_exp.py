@@ -12,20 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Parallel Qwen4 Exp training with Transformers-compatible public interfaces."""
+"""Parallel Qwen4 Exp training with Transformers-compatible public interfaces.
+
+Upstream: https://github.com/huggingface/transformers/blob/v5.24.1/src/transformers/models/
+qwen4_exp/modeling_qwen4_exp.py
+Reference Transformers: 5.24.1 (checkpoint/precision); repository compatibility: 5.19.0.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from transformers import initialization as init
 from transformers.cache_utils import Cache
 from transformers.masking_utils import (
     create_causal_mask,
     create_recurrent_attention_mask,
 )
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -36,13 +46,213 @@ from transformers.utils import can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.output_capturing import capture_outputs
 
+from hyper_parallel.components.modules.attention.gated_delta_net import (
+    GatedDeltaNetModule,
+)
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
+    GroupedExpertsModule,
+)
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 
-from .components.checkpoint import Qwen4ExpCheckpointMixin
-from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
-from .components.mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
-from .components.sequence import gather_optional_outputs, local_slice, sequence_context
-from .components.vision import Qwen4ExpVisionPatchEmbed
+from .checkpoint_mapping import Qwen4ExpCheckpointMixin
+from .components.gated_delta_net import build_gated_delta_net
+from .components.moe import Qwen4ExpTextSparseMoeBlock
+from .sequence import gather_optional_outputs, local_slice, sequence_context
+
+__all__ = [
+    "Qwen4ExpVisionModel",
+    "Qwen4ExpTextModel",
+    "Qwen4ExpModel",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpPreTrainedModel",
+]
+
+
+class DecoderInitialization:
+    """Initialize the same parallel parameters in the main and draft decoders."""
+
+    config: Any
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        # HF custom-code initialization skips parent blocks without direct parameters.
+        if isinstance(module, hf.Qwen4ExpTextTopKRouter):
+            init.normal_(module.weight, std=self.config.initializer_range)
+            return
+        if isinstance(module, GatedDeltaNetModule):
+            init.ones_(module.dt_bias)
+            init.uniform_(module.A_log, 0.01, 16)
+            decay = module.A_log.to_local() if isinstance(module.A_log, DTensor) else module.A_log
+            decay.log_()
+        elif isinstance(module, GroupedExpertsModule):
+            init.normal_(module.gate_up_proj, std=self.config.initializer_range)
+            init.normal_(module.down_proj, std=self.config.initializer_range)
+        else:
+            super()._init_weights(module)  # pylint: disable=no-member
+            return
+        module._hp_reset_after_materialization = False  # pylint: disable=protected-access
+
+
+class _SequenceHistory:
+    """Share CP transport while retaining HF parameter names and forward equations."""
+
+    cp: CPContext | None = None
+
+    def bind_parallel(self, binding: Any) -> None:
+        """Borrow the planner's sequence-ordered process group."""
+        self.cp = binding.cp_context
+
+    def gather_history(self, hidden_states: Tensor) -> tuple:
+        """Restore sequence order before computing cross-token dependencies."""
+        return self.cp.gather_sequence(hidden_states)
+
+
+class Qwen4ExpTextAttention(_SequenceHistory, hf.Qwen4ExpTextAttention):
+    """Keep global rotary positions and the full QSA selection mask."""
+
+    def forward(self, hidden_states: Tensor, *args: Any, **kwargs: Any) -> tuple[Tensor, Tensor | None]:
+        """Return only this rank's query interval, including optional attention weights."""
+        if self.cp is None:
+            return super().forward(hidden_states, *args, **kwargs)
+        full, partition = self.gather_history(hidden_states)
+        states, weights = super().forward(full, *args, **kwargs)
+        length = hidden_states.shape[1]
+        if weights is not None:
+            weights = weights.narrow(-2, partition.offset, length)
+        return states.narrow(1, partition.offset, length).contiguous(), weights
+
+
+class Qwen4ExpTextPLELayer(_SequenceHistory, hf.Qwen4ExpTextPLELayer):
+    """Preserve n-gram and dilated convolution history even for short, padded shards."""
+
+    def forward(self, hidden_states: Tensor, input_ids: Tensor, cache: Any = None,
+                conv_mask: Tensor | None = None) -> Tensor:
+        """Restore the local padding mask to the same length as the global token IDs."""
+        if self.cp is None:
+            return super().forward(hidden_states, input_ids, cache, conv_mask=conv_mask)
+        full, partition = self.gather_history(hidden_states)
+        if conv_mask is not None:
+            conv_mask = self.cp.gather_sequence(conv_mask)[0]
+        output = super().forward(full, input_ids, cache, conv_mask=conv_mask)
+        return output.narrow(1, partition.offset, hidden_states.shape[1]).contiguous()
+
+
+class Qwen4ExpTextDecoderLayer(hf.Qwen4ExpTextDecoderLayer):
+    """Reuse the HF residual and injection sequence around parallel components."""
+
+    def __init__(self, config: hf.Qwen4ExpTextConfig, layer_idx: int, context: dict | None = None) -> None:
+        """Construct the final training attention and expert modules."""
+        GradientCheckpointingLayer.__init__(self)  # pylint: disable=non-parent-init-called
+        self.layer_type = config.layer_types[layer_idx]
+        if self.layer_type == "linear_attention":
+            self.linear_attn = build_gated_delta_net(config, layer_idx, context=context)
+        else:
+            self.self_attn = Qwen4ExpTextAttention(config, layer_idx)
+        self.mlp = Qwen4ExpTextSparseMoeBlock(config, context)
+        self.ple = None
+        if layer_idx + 1 in config.ple_layer_ids:
+            self.ple = Qwen4ExpTextPLELayer(config, layer_idx, config.ple_layer_ids.index(layer_idx + 1))
+        self.attn_hyper_connection = hf.Qwen4ExpTextGatedResidual(config)
+        self.mlp_hyper_connection = hf.Qwen4ExpTextGatedResidual(config)
+
+
+@dataclass
+class DraftInputs:
+    """Carry differentiable activations for one call without hooks or module-global caches."""
+
+    streams: torch.Tensor | None = None
+    positions: torch.Tensor | None = None
+    mask: torch.Tensor | None = None
+
+
+class Qwen4ExpMultiTokenPrediction(DecoderInitialization, Qwen4ExpPreTrainedModel):
+    """Predict one extra token from the decoder's pre-mixer streams and next-token embedding."""
+
+    def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
+        """Construct the draft layer and its independently parameterized residual mixer."""
+        self.cp = sequence_context(context)
+        draft = deepcopy(config)
+        draft.num_hidden_layers = 1
+        draft.layer_types = ["indexed_attention"]
+        draft.ple_layer_ids = []
+        draft.rope_parameters["rope_theta"] = config.mtp["rope_theta"]
+        draft._experts_implementation = "eager"  # pylint: disable=protected-access
+        super().__init__(draft)
+        width = config.hidden_size
+        self.pre_fc_norm_hidden = hf.Qwen4ExpTextRMSNorm(config.hc_count * width, eps=config.rms_norm_eps)
+        self.pre_fc_norm_embedding = hf.Qwen4ExpTextRMSNorm(width, eps=config.rms_norm_eps)
+        self.fc_embedding = nn.Linear(width, width, bias=False)
+        self.fc_hidden = nn.Linear(width, width, bias=False)
+        self.layers = nn.ModuleList([Qwen4ExpTextDecoderLayer(draft, 0, context=context)])
+        self.hyper_connection_mixer = hf.Qwen4ExpTextGatedResidual(draft, use_combine=False)
+        self.rotary_emb = hf.Qwen4ExpTextRotaryEmbedding(draft)
+        self.post_init()
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        next_embeddings: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply MTP fusion, QSA and MoE to teacher-forced input embeddings.
+
+        Args:
+            hidden_states: Input activations with features on the last dimension.
+            next_embeddings: Teacher-forced embeddings of the next token.
+            position_ids: Global text or multimodal rotary position indices.
+            attention_mask: Padding or causal visibility mask.
+        """
+        if self.cp is not None:
+            next_embeddings = local_slice(next_embeddings, self.cp)
+        streams = self.pre_fc_norm_hidden(hidden_states).unflatten(-1, (-1, self.config.hidden_size))
+        next_embeddings = self.fc_embedding(self.pre_fc_norm_embedding(next_embeddings))
+        hidden_states = (self.fc_hidden(streams) + next_embeddings.unsqueeze(-2)).flatten(-2)
+        rope = self.rotary_emb(hidden_states, position_ids)
+        hidden_states = self.layers[0](hidden_states, position_embeddings=rope, attention_mask=attention_mask)
+        output = self.hyper_connection_mixer(hidden_states)
+        return output if self.cp is None else self.cp.gather_sequence(output)[0]
+
+
+class Qwen4ExpVisionPatchProjection(nn.Conv3d):
+    """Evaluate one full-patch convolution per sample as a matrix multiplication.
+
+    The input contains already extracted, non-overlapping patches. Keeping the
+    Conv3d parameter shape preserves checkpoints and initialization, while the
+    linear operation avoids the accelerator's general convolution backward.
+    """
+
+    def __init__(self, in_channels: int, embed_dim: int, kernel_size: tuple[int, int, int]) -> None:
+        """Construct the released five-dimensional kernel and projection bias."""
+        super().__init__(in_channels, embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True)
+
+    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        """Project [N,C,T,H,W] full patches to [N,D,1,1,1].
+
+        Args:
+            patches: Independent full spatiotemporal patches.
+        """
+        if patches.ndim != 5 or tuple(patches.shape[1:]) != (self.in_channels, *self.kernel_size):
+            raise ValueError("patch projection expects one complete [C,T,H,W] kernel per sample")
+        projected = F.linear(patches.flatten(1), self.weight.flatten(1), self.bias)  # pylint: disable=not-callable
+        return projected[:, :, None, None, None]
+
+
+class Qwen4ExpVisionPatchEmbed(hf.Qwen4ExpVisionPatchEmbed):
+    """Keep the HF patch contract and construct the full-patch projection directly."""
+
+    def __init__(self, config: hf.Qwen4ExpVisionConfig) -> None:
+        """Use one projection with the original five-dimensional checkpoint shape."""
+        nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
+        self.patch_size = config.patch_size
+        self.temporal_patch_size = config.temporal_patch_size
+        self.in_channels = config.in_channels
+        self.embed_dim = config.hidden_size
+        kernel = (self.temporal_patch_size, self.patch_size, self.patch_size)
+        self.proj = Qwen4ExpVisionPatchProjection(self.in_channels, self.embed_dim, kernel)
 
 
 class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
@@ -285,17 +495,57 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCo
         return result
 
 
-def build_model(config_path: str, mtp_loss_weight: float = 0.0, **kwargs: Any) -> Qwen4ExpForConditionalGeneration:
-    """Build the training model from a local HF configuration and the Trainer job mesh.
+def _apply_config_overrides(config: hf.Qwen4ExpConfig, overrides: Mapping[str, Any]) -> None:
+    """Apply nested text/vision configuration overrides from a training recipe."""
+    for name, value in overrides.items():
+        if name in ("text_config", "vision_config") and isinstance(value, Mapping):
+            target = getattr(config, name)
+            for key, item in value.items():
+                setattr(target, key, item)
+        else:
+            setattr(config, name, value)
+
+
+def load_model(
+    pretrained_model_name_or_path: str | None = None,
+    *,
+    config_path: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    force_hf: bool = False,
+    mtp_loss_weight: float = 0.0,
+    **kwargs: Any,
+) -> nn.Module:
+    """Build the optimized or native Qwen4 Exp from a local config or checkpoint.
 
     Args:
-        config_path: Local HF configuration file or directory.
-        mtp_loss_weight: Optional draft objective weight.
-        **kwargs: HyperAutoModel initialization and distributed settings.
+        pretrained_model_name_or_path: Local HF checkpoint directory or model identifier.
+        config_path: Local HF config file or directory for config-based initialization.
+        config: Optional nested text_config/vision_config overrides for config-based initialization.
+        force_hf: Select the original Transformers Qwen4 Exp implementation for a
+            single-card baseline; HyperParallel family sharding protocols are not applied.
+        mtp_loss_weight: Optional draft objective weight for the local implementation.
+        **kwargs: Trainer-supplied topology, precision, and model build options.
     """
-    config = hf.Qwen4ExpConfig.from_pretrained(config_path, local_files_only=True)
-    config.hp_mtp_loss_weight = mtp_loss_weight
-    config.text_config.use_cache = False
+    config_overrides = dict(kwargs.pop("config_overrides", None) or {})
+    config_overrides.setdefault("hp_mtp_loss_weight", mtp_loss_weight)
+    if pretrained_model_name_or_path is not None:
+        return HyperAutoModelForImageTextToText.from_pretrained(
+            pretrained_model_name_or_path,
+            force_hf=force_hf,
+            model_factory=None if force_hf else Qwen4ExpForConditionalGeneration,
+            config_overrides=config_overrides,
+            **kwargs,
+        )
+    if config_path is None:
+        raise ValueError("load_model requires pretrained_model_name_or_path or config_path")
+    if force_hf:
+        raise ValueError("force_hf requires pretrained_model_name_or_path")
+    model_config = hf.Qwen4ExpConfig.from_pretrained(config_path, local_files_only=True)
+    if config:
+        _apply_config_overrides(model_config, config)
+    for name, value in config_overrides.items():
+        setattr(model_config, name, value)
+    model_config.text_config.use_cache = False
     return HyperAutoModelForImageTextToText.from_config(
-        config, model_factory=Qwen4ExpForConditionalGeneration, **kwargs
+        model_config, model_factory=Qwen4ExpForConditionalGeneration, **kwargs
     )
